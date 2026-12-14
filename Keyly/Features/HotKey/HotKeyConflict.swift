@@ -71,6 +71,13 @@ enum HotKeyConflictOwner: Equatable {
         }
     }
 
+    /// Whether `argument` is a catalog key (the global shortcuts' feature names) rather than the
+    /// user's own name. The UI translates it: inserted as is, the message read "…taken: menu.undo."
+    var argumentIsCatalogKey: Bool {
+        if case .global = self { return true }
+        return false
+    }
+
     /// Whether the shortcut can be taken from its holder. Not from the system: there is nothing
     /// to free, and a "Reassign" button next to "⌘Q is taken by the system" would be a lie.
     var isReleasable: Bool {

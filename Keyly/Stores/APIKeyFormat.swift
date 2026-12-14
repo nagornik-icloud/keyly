@@ -19,6 +19,10 @@ enum APIKeyFormat {
         case wrongPrefix(expected: String)
         /// The prefix is right, but the key is shorter than any real one — cut off while copying.
         case tooShort
+        /// The key unmistakably belongs to ANOTHER provider (its documented prefix). Carries that
+        /// provider's name. Separate from `wrongPrefix`: an Anthropic key `sk-ant-…` also starts
+        /// with OpenAI's `sk-`, so "it must start with sk-" would be both true and useless.
+        case otherProvider(name: String)
     }
 
     /// The provider as a VALUE, not the type from the store: `APIProvider` lives inside `APIKeyStore`
@@ -27,11 +31,21 @@ enum APIKeyFormat {
     enum Kind: String, CaseIterable {
         case openai
         case gemini
+        case anthropic
     }
+
+    /// Anthropic's documented key prefix. Checked BEFORE the provider rules: OpenAI's own rule is
+    /// "starts with sk-", and an Anthropic key passes it — it would go to api.openai.com and come
+    /// back as a bare "rejected", with nothing saying the key is simply in the wrong section.
+    static let anthropicPrefix = "sk-ant-"
 
     static func check(_ raw: String, provider: Kind) -> Verdict {
         let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !value.isEmpty else { return .empty }
+
+        if provider != .anthropic, value.hasPrefix(anthropicPrefix) {
+            return .otherProvider(name: "Anthropic")
+        }
 
         switch provider {
         case .openai:
@@ -42,6 +56,11 @@ enum APIKeyFormat {
             // Google AI Studio keys start with "AIza" and have a fixed length of 39 characters.
             guard value.hasPrefix("AIza") else { return .wrongPrefix(expected: "AIza") }
             return value.count >= 30 ? .ok : .tooShort
+        case .anthropic:
+            // Anthropic keys start with "sk-ant-" and run to about a hundred characters; 40 is
+            // well below any real one and well above a half-copied prefix.
+            guard value.hasPrefix(anthropicPrefix) else { return .wrongPrefix(expected: anthropicPrefix) }
+            return value.count >= 40 ? .ok : .tooShort
         }
     }
 
@@ -53,9 +72,12 @@ enum APIKeyFormat {
     ///
     /// This was learned the hard way: a "prefix is mandatory" rule marked a working key as
     /// broken and disabled the network check for it — worse than before.
+    ///
+    /// `otherProvider` IS blocked: `sk-ant-` is Anthropic's documented prefix, no other provider
+    /// issues it, so the request to the wrong provider can only end in a misleading "rejected".
     static func blocksNetworkCheck(_ verdict: Verdict) -> Bool {
         switch verdict {
-        case .empty, .tooShort: return true
+        case .empty, .tooShort, .otherProvider: return true
         case .ok, .wrongPrefix: return false
         }
     }
@@ -66,6 +88,7 @@ enum APIKeyFormat {
         case .empty:                    return ("keys.format.empty", "")
         case .wrongPrefix(let expected): return ("keys.format.wrongPrefix", expected)
         case .tooShort:                 return ("keys.format.tooShort", "")
+        case .otherProvider(let name):  return ("keys.format.otherProvider", name)
         }
     }
 }

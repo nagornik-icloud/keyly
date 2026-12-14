@@ -68,7 +68,9 @@ struct CustomAIModule: Identifiable, Codable, Equatable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decode(UUID.self, forKey: .id)
         name = try c.decode(String.self, forKey: .name)
-        prompt = try c.decode(String.self, forKey: .prompt)
+        let storedPrompt = try c.decode(String.self, forKey: .prompt)
+        prompt = Self.formerDefaultPrompts.contains(storedPrompt.trimmingCharacters(in: .whitespacesAndNewlines))
+            ? "" : storedPrompt
         hotKey = try c.decodeIfPresent(KeyCombo.self, forKey: .hotKey)
         onlyInTextField = try c.decodeIfPresent(Bool.self, forKey: .onlyInTextField) ?? true
         // Migration from two bools to one choice. "Paste" won over "copy": if both were on,
@@ -105,6 +107,22 @@ struct CustomAIModule: Identifiable, Codable, Equatable {
 }
 
 extension CustomAIModule {
+    /// Whether there is a task to send. An empty instruction is never sent: the model would get
+    /// bare text with nothing to do, answer something, and the request would still be paid for.
+    var hasInstruction: Bool {
+        !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    /// What a new module used to get as its REAL instruction (in earlier versions), not as a grey
+    /// hint. It looked like a placeholder, so people left it in place, and the module sent the model
+    /// "Describe what should be done with the text" as the task. Read back as empty: the field then
+    /// shows the hint, and the module says the instruction is missing instead of spending a request.
+    /// Literals, not catalog keys: the catalog text for the hint may change, the stored data won't.
+    static var formerDefaultPrompts: Set<String> {
+        ["Опиши, что нужно сделать с текстом.",
+         "Describe what should be done with the text."]
+    }
+
     /// One request shape for the real run and the try-out, so the try-out shows exactly
     /// what the module will do.
     static func requestText(instruction: String, text: String) -> String {

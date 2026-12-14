@@ -11,9 +11,18 @@ class MenuBarController: NSObject, VoiceTimerPresenting, MenuBarAnimating {
     var showOnboardingHandler: ((ModuleKind?, Bool) -> Void)?
 
     private var statusItem: NSStatusItem?
+    /// The icon is the ONLY way back to Keyly once the window is closed, so in the normal state
+    /// it is named: the product name on hover and for VoiceOver. VoiceOver used to read the
+    /// leftover placeholder "Magic", and hovering showed nothing. The product name is a brand
+    /// and is not translated (the window header shows it the same way).
+    private static let productName = "Keyly"
+    /// Keyly's own sign — a K on a keycap — instead of the stock `circle.grid.2x2`,
+    /// which said nothing about the product. A template vector, so macOS tints it for a light and a
+    /// dark menu bar; the colored app icon would be a blot there.
     private let defaultImage: NSImage? = {
-        let img = NSImage(systemSymbolName: "circle.grid.2x2", accessibilityDescription: "Magic")
-        img?.isTemplate = true
+        let img = NSImage(resource: .menuBarIcon)
+        img.isTemplate = true
+        img.accessibilityDescription = MenuBarController.productName
         return img
     }()
     private lazy var spinner: NSProgressIndicator = {
@@ -75,8 +84,10 @@ class MenuBarController: NSObject, VoiceTimerPresenting, MenuBarAnimating {
 
     func showVoiceTimer(_ text: String) {
         guard let button = statusItem?.button else { return }
+        // Recording takes over the icon even mid-operation: the mic is the only sign it is on.
+        removeOperationSpinner()
         currentState = .recording
-        let mic = NSImage(systemSymbolName: "mic.fill", accessibilityDescription: "Recording")
+        let mic = NSImage(systemSymbolName: "mic.fill", accessibilityDescription: "menubar.recording.a11y".loc)
         mic?.isTemplate = true
         button.image = mic
         button.contentTintColor = .systemRed
@@ -102,8 +113,12 @@ class MenuBarController: NSObject, VoiceTimerPresenting, MenuBarAnimating {
     func beginMenuAnimation() {
         guard currentState == .normal, let button = statusItem?.button else { return }
         currentState = .animating
-        // Fix the width, otherwise variableLength collapses to 0 without an image.
-        statusItem?.length = 24
+        // Fix the width, otherwise variableLength collapses to 0 without an image. Fixed at the
+        // width the item has RIGHT NOW with its icon, not at a guessed number: the old 24pt
+        // differed from the icon's width, so on every operation (dozens a day) the item changed
+        // width and the icons to its left twitched, and twitched back at the end.
+        let iconWidth = button.bounds.width
+        statusItem?.length = iconWidth > 0 ? iconWidth : Self.fallbackOperationWidth
         button.image = nil
         button.title = ""
         if spinner.superview !== button {
@@ -118,22 +133,50 @@ class MenuBarController: NSObject, VoiceTimerPresenting, MenuBarAnimating {
         spinner.startAnimation(nil)
     }
 
+    /// Item width during an operation if the icon's own width could not be read (item not laid out).
+    private static let fallbackOperationWidth: CGFloat = 24
+
+    /// The spinner and the held width go away whatever the state is now. The whole exit used to be
+    /// behind `currentState == .animating`: pause switched on or dictation started during the
+    /// operation changed the state, and the spinner stayed over the icon with the width held.
+    /// The normal icon comes back only from `.animating` — pause and recording keep their own.
     func endMenuAnimation() {
-        guard currentState == .animating else { return }
+        // Icon first, then the variable width: the width it returns to is the icon's, the same
+        // one that was held during the operation.
+        if currentState == .animating { restoreNormalIcon() }
+        removeOperationSpinner()
+    }
+
+    /// Stops and removes the operation spinner and releases the width held for it. Safe to call
+    /// when there is none.
+    private func removeOperationSpinner() {
+        guard spinner.superview != nil else { return }
         spinner.stopAnimation(nil)
         spinner.removeFromSuperview()
         statusItem?.length = NSStatusItem.variableLength
-        restoreNormalIcon()
     }
 
     private func restoreNormalIcon() {
         guard let button = statusItem?.button else { return }
         currentState = .normal
         button.image = defaultImage
+        button.toolTip = Self.productName
         // Reset the tint — a template image then adapts to the menu bar theme by itself.
         button.contentTintColor = nil
         button.title = ""
         button.imagePosition = .imageOnly
+        // An alarm that came while recording was held back (see `tapHealthChanged`): now that the
+        // icon is idle again, it shows.
+        if HotKeyManager.shared.tapIsUnhealthy { showAlarm() }
+    }
+
+    /// The alarm icon, with the tooltip naming the list to fix: Accessibility, or Input Monitoring
+    /// when macOS strips key presses from a live tap.
+    private func showAlarm() {
+        currentState = .alarm
+        statusItem?.button?.image = alarmImage
+        statusItem?.button?.toolTip = (HotKeyManager.shared.keysStrippedBySystem
+                                       ? "menubar.dead.tooltip.inputMonitoring" : "menubar.dead.tooltip").loc
     }
 
     // MARK: - Menu
@@ -149,13 +192,14 @@ class MenuBarController: NSObject, VoiceTimerPresenting, MenuBarAnimating {
     /// The icon must reflect the pause — otherwise it is visible only in the menu.
     func applyPauseState() {
         if AppPause.isPaused {
+            // The pause icon replaces the spinner of an operation still running; otherwise both
+            // are drawn on top of each other.
+            removeOperationSpinner()
             currentState = .paused
             statusItem?.button?.image = pausedImage
             statusItem?.button?.toolTip = "menubar.paused.tooltip".loc
         } else if currentState == .paused {
-            currentState = .normal
-            statusItem?.button?.image = defaultImage
-            statusItem?.button?.toolTip = nil
+            restoreNormalIcon()
         }
     }
 
@@ -171,7 +215,9 @@ class MenuBarController: NSObject, VoiceTimerPresenting, MenuBarAnimating {
         // dropping the feature rather than moving the entry point:
         //   · custom modules and snippets WITHOUT a hotkey — there is no other way to run them;
         //     they will leave the menu once the snippet palette and a mandatory module hotkey exist.
-        let custom = CustomModuleStore.load().filter { $0.hotKey == nil }
+        // Only ENABLED modules, like the snippets below: a disabled module does not run, and its
+        // menu item silently did nothing — no badge, no sound — which reads as a breakage.
+        let custom = CustomModuleStore.load().filter { $0.isEnabled && $0.hotKey == nil }
         if !custom.isEmpty {
             menu.addItem(submenuItem("menu.customModules".loc, items: custom.map {
                 menuLeaf($0.name.isEmpty ? "menu.untitled".loc : $0.name,
@@ -279,6 +325,7 @@ class MenuBarController: NSObject, VoiceTimerPresenting, MenuBarAnimating {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let button = item.button {
             button.image = defaultImage
+            button.toolTip = Self.productName
             button.imagePosition = .imageOnly
         }
         statusItem = item
@@ -292,14 +339,11 @@ class MenuBarController: NSObject, VoiceTimerPresenting, MenuBarAnimating {
     @objc private func tapHealthChanged() {
         let unhealthy = HotKeyManager.shared.tapIsUnhealthy
         switch (unhealthy, currentState) {
-        case (true, .normal):
-            currentState = .alarm
-            statusItem?.button?.image = alarmImage
-            statusItem?.button?.toolTip = "menubar.dead.tooltip".loc
+        case (true, .normal), (true, .alarm):
+            // Already alarmed: the cause may have changed, and with it the tooltip.
+            showAlarm()
         case (false, .alarm):
-            currentState = .normal
-            statusItem?.button?.image = defaultImage
-            statusItem?.button?.toolTip = nil
+            restoreNormalIcon()
         default:
             break   // recording or processing in progress — leave the icon alone
         }

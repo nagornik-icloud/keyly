@@ -10,6 +10,12 @@ struct HotKeyRecorderView: NSViewRepresentable {
         applyBinding(to: nsView)
     }
 
+    /// The width the field itself asks for (`HotKeyRecorderNSView.preferredWidth`); the height is the caller's.
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: HotKeyRecorderNSView, context: Context) -> CGSize? {
+        let height = proposal.height ?? Theme.Size.control
+        return CGSize(width: nsView.preferredWidth, height: height.isFinite ? height : Theme.Size.control)
+    }
+
     /// Test identifier and screen reader name. Set ON THE NSView ITSELF, not via a SwiftUI
     /// modifier: `.accessibilityIdentifier` on an `NSViewRepresentable` doesn't reach the AX tree —
     /// a real tree walk showed the field as a nameless `AXStaticText` without an identifier, so
@@ -43,10 +49,48 @@ class HotKeyRecorderNSView: NSView {
             if oldValue != isRecording {
                 HotKeyManager.shared.setRecordingMode(isRecording)
                 updateSystemKeyTap(isRecording: isRecording)
+                heldWidth = isRecording ? bounds.width : nil
             }
             updateLabel()
             needsDisplay = true
         }
+    }
+
+    /// The width the field had when recording began; kept until it ends.
+    ///
+    /// The field hugs its value, and "Recording keys…" is wider than "F3": the field grew by 69pt for
+    /// the second of recording and shrank back, dragging the "…" and the whole strip along.
+    /// Now the width holds, and the prompt is shown only where it fits —
+    /// always in an empty field (its resting width is reserved for it, see `preferredWidth`); in a
+    /// field with a value the value stays, in the accent colour under the dashed outline, as macOS
+    /// keyboard settings do. VoiceOver hears "Recording keys…" either way.
+    private var heldWidth: CGFloat?
+
+    /// Inner padding between the text and the field's edge, each side. Not private: the snapshot
+    /// stand-in (`HotKeyFieldSnapshot`) is measured by the same numbers.
+    static let textInset: CGFloat = 8
+
+    /// No narrower than this: a 24pt box around a single "~" reads as a scrap rather than a field and
+    /// is hard to hit with the mouse. Applied HERE, not by a SwiftUI frame around the view: the dashed
+    /// recording outline is drawn on this view's bounds, and with the minimum outside it a held "F3"
+    /// got a 32pt dashed box inside a 64pt field.
+    static let minWidth: CGFloat = 64
+
+    /// The width the field asks SwiftUI for: its text plus padding; while recording, the held width.
+    ///
+    /// An EMPTY field reserves room for the recording prompt as well as for "Set shortcut": then
+    /// pressing it changes the text but not the size.
+    var preferredWidth: CGFloat {
+        if let heldWidth { return heldWidth }
+        let text = keyCombo.map { textWidth($0.description) }
+            ?? max(textWidth("hotkey.recorder.set".loc), textWidth("hotkey.recorder.listening".loc))
+        return max(text + 2 * Self.textInset, Self.minWidth)
+    }
+
+    private func textWidth(_ text: String) -> CGFloat {
+        let cell = NSTextFieldCell(textCell: text)
+        cell.font = label.font
+        return ceil(cell.cellSize.width)
     }
 
     var onKeyComboChanged: ((KeyCombo?) -> Void)?
@@ -78,8 +122,8 @@ class HotKeyRecorderNSView: NSView {
         label.alignment = .center
         NSLayoutConstraint.activate([
             label.centerYAnchor.constraint(equalTo: centerYAnchor),
-            label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
-            label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8)
+            label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: Self.textInset),
+            label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -Self.textInset)
         ])
         // For a screen reader this is a BUTTON, not a label: it is clicked to record a shortcut.
         // By default `NSView` reports the role `AXUnknown`/`AXStaticText`, and the control was
@@ -134,20 +178,30 @@ class HotKeyRecorderNSView: NSView {
         }
     }
 
+    /// Reached only when the event tap is NOT installed (no Accessibility permission): otherwise
+    /// the tap takes the press first and swallows it. Both paths share one decision.
     override func keyDown(with event: NSEvent) {
         if !isRecording {
             super.keyDown(with: event)
             return
         }
-        if event.keyCode == 53 { // Esc
+        apply(HotKeyRecorderKey.verdict(keyCode: event.keyCode, modifiers: event.modifierFlags))
+    }
+
+    /// Carries out the decision about a press and ends recording.
+    private func apply(_ verdict: HotKeyRecorderKey.Verdict) {
+        switch verdict {
+        case .cancel:
+            // Nothing is written: resigning first responder ends recording, and the label goes
+            // back to the shortcut that was there before.
+            break
+        case .clear:
             keyCombo = nil
             onKeyComboChanged?(nil)
-            window?.makeFirstResponder(nil)
-            return
+        case .assign(let combo):
+            keyCombo = combo
+            onKeyComboChanged?(combo)
         }
-        let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
-        keyCombo = KeyCombo(keyCode: event.keyCode, modifiers: mods)
-        onKeyComboChanged?(keyCombo)
         window?.makeFirstResponder(nil)
     }
 
@@ -228,22 +282,27 @@ class HotKeyRecorderNSView: NSView {
             return nil
         }
         let keyCode = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
-        let mods = NSEvent.ModifierFlags(rawValue: UInt(event.flags.rawValue)).intersection([.command, .option, .control, .shift])
-        let combo = KeyCombo(keyCode: keyCode, modifiers: mods, isSystemKey: false)
+        let mods = NSEvent.ModifierFlags(rawValue: UInt(event.flags.rawValue))
+        // Esc and Backspace are decided HERE, not in `keyDown`: this tap sits ahead of the window
+        // and the press is swallowed below, so `keyDown` never sees it. Swallowed for cancel and
+        // clear too — a bare Esc reaching the window would close the sheet or popover the field
+        // lives in, and a Backspace would reach whatever takes focus next.
+        let verdict = HotKeyRecorderKey.verdict(keyCode: keyCode, modifiers: mods)
         DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            self.keyCombo = combo
-            self.onKeyComboChanged?(combo)
-            self.window?.makeFirstResponder(nil)
+            self?.apply(verdict)
         }
         return nil
     }
 
     private func updateLabel() {
+        defer { invalidateIntrinsicContentSize() }
         if isRecording {
-            label.stringValue = "hotkey.recorder.listening".loc
+            let prompt = "hotkey.recorder.listening".loc
+            let room = (heldWidth ?? bounds.width) - 2 * Self.textInset
+            label.stringValue = textWidth(prompt) <= room
+                ? prompt : (keyCombo?.description ?? prompt)
             label.textColor = Self.accent
-            setAccessibilityValue("hotkey.recorder.listening".loc)
+            setAccessibilityValue(prompt)
         } else if let combo = keyCombo {
             label.stringValue = combo.description
             label.textColor = NSColor.white.withAlphaComponent(0.92)

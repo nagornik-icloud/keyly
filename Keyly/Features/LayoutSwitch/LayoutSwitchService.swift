@@ -25,7 +25,7 @@ class TextSelector {
         // Carbon hotkey can still fire — so an explicit check is needed.
         guard !CaretProbe.isSecureNow() else {
             Log.warn(.layout, "TextSelector: secure-поле — конвертация раскладки отменена")
-            badgePresenter?.showBadge(CaretProbe.secureInputLooksStuck() ? BadgeText.secureStuck : BadgeText.secureField, kind: .warning)
+            badgePresenter?.showBadge(CaretProbe.secureInputLooksStuck() ? BadgeText.secureStuck : BadgeText.secureField)
             return
         }
 
@@ -37,6 +37,25 @@ class TextSelector {
             return
         }
 
+        if lastEvent.kind == .character {
+            let elapsed = Date().timeIntervalSince(lastEvent.timestamp)
+            guard elapsed <= Timing.recentTypingWindow else {
+                Log.warn(.layout, "TextSelector: символное нажатие было \(elapsed)s назад — пропускаем")
+                return
+            }
+        }
+
+        // Only in a text field — checked AFTER the silent exits above (nothing to convert is not
+        // worth a badge) and BEFORE the first synthetic key: outside a field ⌘⇧← and the typed
+        // word land in a file list, a web page's hotkeys or an open menu.
+        let typed = lastEvent.kind == .character
+            ? InputMonitor.shared.recentlyTypedCharacters(count: 64, maxGap: Self.typingGap) : ""
+        let gate = InputFieldCheck.evaluate(.layoutSwitch, typed: typed).verdict
+        if case .refuse(let reason) = gate {
+            badgePresenter?.showBadge(BadgeText.refusal(reason))
+            return
+        }
+
         InputMonitor.shared.suspend(for: Timing.monitorSuspendWindow)
 
         switch lastEvent.kind {
@@ -44,13 +63,11 @@ class TextSelector {
             Log.info(.layout, "TextSelector: обнаружено выделение — конвертируем")
             await handleExistingSelection()
         case .character:
-            let elapsed = Date().timeIntervalSince(lastEvent.timestamp)
-            guard elapsed <= Timing.recentTypingWindow else {
-                Log.warn(.layout, "TextSelector: символное нажатие было \(elapsed)s назад — пропускаем")
-                return
-            }
             Log.info(.layout, "TextSelector: конвертируем последнее слово")
-            await handleLastWordRewrite()
+            await handleLastWordRewrite(inTerminal: gate == .terminalRetype)
+        case .separator:
+            // `lastRelevantEvent` skips Enter and Tab; they are recorded for snippet triggers only.
+            break
         }
     }
 
@@ -66,8 +83,9 @@ class TextSelector {
         }
         // Direction comes from the text ITSELF, not the current layout: the selection could have
         // been typed at any time in any layout (see detectLayout).
-        let sourceLayout = resolveLayout(of: selected)
-        let converted = convertKnowingLayout(selected, sourceLayout)
+        let table = KeyboardLayoutService.conversion()
+        let sourceLayout = resolveLayout(of: selected, by: table)
+        let converted = convertKnowingLayout(selected, sourceLayout, by: table)
         await replaceSelection(with: converted)
         // Switch the system ONLY after a successful replacement: otherwise a failed copy would
         // leave the layout flipped and the text unfixed.
@@ -76,25 +94,40 @@ class TextSelector {
         ClipboardManager.restore(snapshot)
     }
 
+    /// The text as the hotkey would rewrite it — the chosen pair's table, the direction from the
+    /// text itself. The try-out on the "Layout" screen shows exactly this: it used to convert by
+    /// the fixed "US ↔ Russian (Mac)" table, and with "Russian – PC" or Dvorak it promised a word
+    /// the hotkey would not type.
+    static func converted(_ text: String) -> String {
+        let table = KeyboardLayoutService.conversion()
+        return convertKnowingLayout(text, resolveLayout(of: text, by: table), by: table)
+    }
+
     /// Conversion direction: from the text first (reliable), then from the current system
     /// layout (when the text has no letters — e.g. only punctuation).
-    private static func resolveLayout(of text: String) -> LayoutMapper.Layout? {
-        LayoutMapper.detectLayout(of: text) ?? KeyboardLayoutService.currentLayout()
+    private static func resolveLayout(of text: String, by table: LayoutConversion) -> LayoutMapper.Layout? {
+        table.detectLayout(of: text) ?? KeyboardLayoutService.currentLayout()
     }
 
     /// Conversion with a known direction. Falls back to guessing only when a third layout is
     /// active or TIS returned nothing: then there's no way to know the direction.
-    private static func convertKnowingLayout(_ text: String, _ layout: LayoutMapper.Layout?) -> String {
+    ///
+    /// `table` is the CHOSEN pair's (`KeyboardLayoutService.conversion()`), not a fixed
+    /// "US ↔ Russian (Mac)": with "Russian – PC", Ukrainian or Dvorak the keys type other
+    /// characters, and the fixed table produced a wrong word.
+    private static func convertKnowingLayout(_ text: String, _ layout: LayoutMapper.Layout?,
+                                             by table: LayoutConversion) -> String {
         guard let layout else {
             Log.warn(.layout, "Раскладка вне пары RU/EN — конвертируем угадыванием (обратимость не гарантирована)")
-            return LayoutMapper.convert(text)
+            return table.convert(text)
         }
-        return LayoutMapper.convert(text, from: layout)
+        return table.convert(text, from: layout)
     }
 
     /// Switches the system to the other side of the pair. If the layout isn't in the pair,
     /// the system is left alone: the old "next in cycle" sent it to an unrelated source.
     private static func switchLayout(from layout: LayoutMapper.Layout?) {
+        if !UserDefaults.standard.bool(forKey: SettingsKeys.layoutTried) { UserDefaults.standard.set(true, forKey: SettingsKeys.layoutTried) }  // "First steps": every path ends here after a successful replacement
         guard let layout else { return }
         KeyboardLayoutService.switchToOpposite(of: layout)
     }
@@ -122,12 +155,13 @@ class TextSelector {
         let typed = InputMonitor.shared.recentlyTypedCharacters(count: 64, maxGap: Self.typingGap)
         guard let word = TerminalTargets.lastTypedWord(in: typed) else {
             Log.warn(.layout, "TextSelector: терминал — в буфере ввода нет слова, отказ")
-            badgePresenter?.showBadge(BadgeText.readFailed, kind: .warning)
+            badgePresenter?.showBadge(BadgeText.readFailed)
             return
         }
 
-        let sourceLayout = resolveLayout(of: word)
-        let converted = convertKnowingLayout(word, sourceLayout)
+        let table = KeyboardLayoutService.conversion()
+        let sourceLayout = resolveLayout(of: word, by: table)
+        let converted = convertKnowingLayout(word, sourceLayout, by: table)
         guard converted != word else {
             Log.info(.layout, "TextSelector: терминал — слово не меняется, ничего не делаем")
             return
@@ -152,10 +186,10 @@ class TextSelector {
         switchLayout(from: sourceLayout)
     }
 
-    private static func handleLastWordRewrite() async {
+    private static func handleLastWordRewrite(inTerminal: Bool) async {
         // A terminal can't "select the word to the left": the combo goes to the shell as an
         // escape sequence and prints as garbage (";2D" in practice). It has its own path.
-        if TerminalTargets.isFrontmostTerminal() {
+        if inTerminal {
             await rewriteLastWordByRetyping()
             return
         }
@@ -185,8 +219,9 @@ class TextSelector {
         }
 
         let word = String(lastWordReversed.reversed())
-        let sourceLayout = resolveLayout(of: word)
-        let converted = convertKnowingLayout(word, sourceLayout)
+        let table = KeyboardLayoutService.conversion()
+        let sourceLayout = resolveLayout(of: word, by: table)
+        let converted = convertKnowingLayout(word, sourceLayout, by: table)
 
         // Build the new selection content: original prefix + converted last word + (optional
         // trailing space). The selection is still active — replaceSelection replaces it in one
@@ -202,6 +237,10 @@ class TextSelector {
 
         Log.info(.layout, "TextSelector: конвертировано слово, \(word.count) симв.")  // the text itself is NOT logged
         await replaceSelection(with: newText)
+        // The buffer must reflect what is now ON SCREEN, as in the terminal path: otherwise a second
+        // press (convert back) in a field proven only by the typed echo finds the old word before
+        // the caret, gets no echo and is refused as "no field".
+        InputMonitor.shared.seedTypedCharacters(converted)
         // Only after a successful replacement (see scenario 1).
         switchLayout(from: sourceLayout)
         UsageStatsStore.shared.record(.layoutSwitches)
@@ -277,13 +316,18 @@ class TextSelector {
 
     private static func selectedTextViaAX() -> String? {
         guard let element = focusedElement() else { return nil }
-        if let direct = copyAXString(element: element, attribute: kAXSelectedTextAttribute as CFString) {
+        // An empty string is "no answer", not "the selection is empty": right after ⌘⇧← some
+        // fields report the selection a moment late, and "" used to end the attempt without
+        // trying ⌘C.
+        if let direct = copyAXString(element: element, attribute: kAXSelectedTextAttribute as CFString),
+           !direct.isEmpty {
             return direct
         }
         guard let full = copyAXString(element: element, attribute: kAXValueAttribute as CFString),
               let range = copyAXSelectedRange(element: element),
               let swiftRange = Range(range, in: full) else { return nil }
-        return String(full[swiftRange])
+        let piece = String(full[swiftRange])
+        return piece.isEmpty ? nil : piece
     }
 
     private static func focusedElement() -> AXUIElement? {

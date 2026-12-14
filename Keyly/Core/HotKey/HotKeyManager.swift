@@ -28,7 +28,9 @@ final class HotKeyManager {
     private var isHotKeyHandlingSuspended = false
     private var recordingBlockCount = 0
     private var isInsertingSnippet = false
-    
+    /// Esc during dictation belongs to Keyly and must not reach the app (see `EscSwallowPolicy`).
+    private var escPolicy = EscSwallowPolicy(afterCancelWindow: BadgeMessage.shortDuration)
+
     private(set) var layoutSwitchCombo: KeyCombo?
     private(set) var errorFixCombo: KeyCombo?
     private(set) var voiceToTextCombo: KeyCombo?
@@ -96,7 +98,7 @@ final class HotKeyManager {
     func pollTapHealth() -> Bool {
         guard hotKeysAreRunning else {
             // The tap is intentionally not running (no permission, paused) — not a failure.
-            return setUnhealthy(false)
+            return settle(unhealthy: false, keysStripped: false)
         }
         let alive: Bool
         if let tap = keyEventTap {
@@ -114,20 +116,47 @@ final class HotKeyManager {
         }
         if alive {
             tapDownStreak = 0
-            return setUnhealthy(false)
+            // Enabled is not enough: macOS may have cut key presses out of the tap (EventTapGrant).
+            // That state does not pass on its own and a fixed permission is picked up by a restart,
+            // so no threshold and no re-creation here.
+            let stripped = EventTapGrant.keysStripped(grantedMasks: EventTapGrant.grantedHIDMasks()) == true
+            return settle(unhealthy: stripped, keysStripped: stripped)
         }
         tapDownStreak += 1
         // Threshold: three failed attempts. Polling once a second that's ~3 s of continuous
         // death — enough for a routine timeout to recover on its own.
-        return setUnhealthy(tapDownStreak >= 3)
+        // Already alarmed (key presses were stripped, now the tap is gone): no two-second gap in
+        // the alarm while the streak builds up again.
+        return settle(unhealthy: tapDownStreak >= 3 || tapIsUnhealthy, keysStripped: false)
+    }
+
+    /// The tap is enabled, yet macOS delivers it no key presses: the list to fix is Input
+    /// Monitoring, not Accessibility. Read by the UI to name the right one.
+    private(set) var keysStrippedBySystem = false
+
+    /// Applies both flags and posts one notification if either changed (the UI reads the cause
+    /// together with the alarm).
+    private func settle(unhealthy: Bool, keysStripped: Bool) -> Bool {
+        let causeChanged = keysStrippedBySystem != keysStripped
+        if causeChanged {
+            keysStrippedBySystem = keysStripped
+            if keysStripped {
+                Log.error(.hotKey, "HotKeyManager: тап включён, но macOS не отдаёт ему нажатия — Мониторинг ввода")
+            }
+        }
+        let alarmChanged = setUnhealthy(unhealthy)
+        if causeChanged && !alarmChanged {
+            NotificationCenter.default.post(name: .eventTapHealthChanged, object: nil)
+        }
+        return alarmChanged || causeChanged
     }
 
     private func setUnhealthy(_ value: Bool) -> Bool {
         guard tapIsUnhealthy != value else { return false }
         tapIsUnhealthy = value
-        Log.error(.hotKey, value
-                  ? "HotKeyManager: тап НЕ поднимается \(tapDownStreak) попыток подряд — тревога"
-                  : "HotKeyManager: тап снова жив, тревога снята")
+        Log.error(.hotKey, !value ? "HotKeyManager: тап снова жив, тревога снята"
+                  : keysStrippedBySystem ? "HotKeyManager: тап включён, но нажатия срезаны — тревога"
+                  : "HotKeyManager: тап НЕ поднимается \(tapDownStreak) попыток подряд — тревога")
         NotificationCenter.default.post(name: .eventTapHealthChanged, object: nil)
         return true
     }
@@ -585,16 +614,50 @@ final class HotKeyManager {
         }
     }
     
-    private func handleRawEvent(event: CGEvent) -> Unmanaged<CGEvent>? {
-        // Pause turns off ALL hotkeys at once — one gate at the entry, not a check in every branch:
-        // a copy of the condition in six places would drift, and one hotkey would keep working
-        // while paused as a random glitch.
-        if AppPause.isPaused { return Unmanaged.passUnretained(event) }
+    /// Asks `EscSwallowPolicy` about a key press and does what it says. `true` = the press belongs to
+    /// Keyly and the tap swallows it; `false` = keep going through the usual branches.
+    private func swallowsEsc(_ event: CGEvent, isOurSynthetic: Bool) -> Bool {
+        let modifiers: CGEventFlags = [.maskCommand, .maskAlternate, .maskControl, .maskShift]
+        let press = EscSwallowPolicy.Press(
+            keyCode: event.getIntegerValueField(.keyboardEventKeycode),
+            hasModifiers: !event.flags.intersection(modifiers).isEmpty,
+            isAutorepeat: event.getIntegerValueField(.keyboardEventAutorepeat) != 0,
+            isOurSynthetic: isOurSynthetic)
+        switch escPolicy.verdict(for: press,
+                                 dictationCancellable: OperationGate.dictationCancellable,
+                                 now: ProcessInfo.processInfo.systemUptime) {
+        case .pass:
+            return false
+        case .cancelDictation:
+            Log.info(.hotKey, "HotKeyManager: Esc во время диктовки — отменяем, приложению не отдаём")
+            OperationGate.cancelFromKeyTap()
+            return true
+        case .dismissCancelBadge:
+            OperationGate.dismissCancelBadge()
+            return true
+        case .swallowRepeat:
+            return true
+        }
+    }
 
+    private func handleRawEvent(event: CGEvent) -> Unmanaged<CGEvent>? {
         // Detect our own synthetic events (backspace / Cmd+V from SnippetService etc.) — they must
         // not be swallowed, otherwise we'd block our own paste.
         let pid = pid_t(event.getIntegerValueField(.eventSourceUnixProcessID))
         let isOurSynthetic = pid == ProcessInfo.processInfo.processIdentifier
+
+        // Esc during dictation is swallowed here, BEFORE the pause gate, the hotkey branches and
+        // the suspension check: it is the cancel of what is on screen right now, not a hotkey, and
+        // the app in front must never see it (it would leave full screen). Pause can be switched on
+        // from the menu mid-dictation — the passive monitors would still cancel, and the Esc leaked.
+        if event.type == .keyDown, swallowsEsc(event, isOurSynthetic: isOurSynthetic) {
+            return nil
+        }
+
+        // Pause turns off ALL hotkeys at once — one gate at the entry, not a check in every branch:
+        // a copy of the condition in six places would drift, and one hotkey would keep working
+        // while paused as a random glitch.
+        if AppPause.isPaused { return Unmanaged.passUnretained(event) }
 
         // While a snippet is being inserted, swallow live user input so keystrokes don't
         // squeeze in between our backspaces and Cmd+V.
@@ -822,9 +885,10 @@ final class HotKeyManager {
         }
         let longest = eligible.flatMap(\.triggers).map(\.count).max() ?? 0
         guard longest >= 2 else { return false }
-        // +1 to the window: in "after separator" mode the tail ends with the separator, and the
-        // word itself starts one character earlier.
-        let typed = InputMonitor.shared.lastNTypedCharacters(count: longest + 1)
+        // +2 to the window: in "after separator" mode the tail ends with the separator, and one
+        // more character in front of the trigger tells whether it starts a word or ends one
+        // ("gmail " must not fire "mail", see `SnippetSearch.startsWord`).
+        let typed = InputMonitor.shared.lastNTypedCharacters(count: longest + 2)
         let justTyped = typed.last
 
         // A new keystroke arrived — the previous deferred match is no longer relevant,
@@ -1016,26 +1080,47 @@ final class HotKeyManager {
         (SettingsKeys.cheatsheetHotKey,    KeyCombo(keyCode: UInt16(kVK_ANSI_Slash), modifiers: [.command, .option])),
     ]
 
+    /// The out-of-the-box combo stored under `key`, or `nil` if that field has none.
+    /// Feeds "Restore default" in the field menu from the same table the seeding uses.
+    static func defaultCombo(for key: String) -> KeyCombo? {
+        defaultHotKeys.first { $0.key == key }?.combo
+    }
+
+    /// Reset all combos to defaults.
+    ///
+    /// Overwrite ALL keys, not just empty ones: the point of the action is to return the
+    /// original state to someone confused by their assignments, and a "partial reset" would
+    /// leave them in exactly the same confusion. The one exception is a default that something
+    /// else holds by now (`outsideOwner`): it is NOT written — that would give one key two
+    /// holders — and comes back in `skipped` so the screen can say who holds it.
+    @discardableResult
+    func resetHotKeysToDefaults(outsideOwner: (KeyCombo) -> HotKeyConflictOwner?) -> HotKeyResetPlan {
+        let defaults = UserDefaults.standard
+        let plan = HotKeyResetPlan.make(
+            defaults: Self.defaultHotKeys,
+            current: { key in
+                defaults.data(forKey: key).flatMap { try? JSONDecoder().decode(KeyCombo.self, from: $0) }
+            },
+            outsideOwner: outsideOwner)
+        for write in plan.writes {
+            if let combo = write.combo {
+                if let data = try? JSONEncoder().encode(combo) {
+                    defaults.set(data, forKey: write.key)
+                }
+            } else {
+                defaults.removeObject(forKey: write.key)
+            }
+        }
+        Log.info(.hotKey, "Хоткеи сброшены к дефолтам, пропущено занятых: \(plan.skipped.count)")
+        NotificationCenter.default.post(name: .customHotKeyChanged, object: nil)
+        return plan
+    }
+
     /// Seeds the defaults into `UserDefaults` ONCE per installation.
     ///
     /// Why seed instead of substituting a default "when there's no entry": a removed hotkey is
     /// also a missing entry, and substitution would bring it back on every launch. The user
     /// couldn't disable a combo at all.
-    /// Reset all combos to defaults.
-    ///
-    /// Overwrite ALL keys, not just empty ones: the point of the action is to return the
-    /// original state to someone confused by their assignments, and a "partial reset" would
-    /// leave them in exactly the same confusion.
-    func resetHotKeysToDefaults() {
-        let defaults = UserDefaults.standard
-        for (key, combo) in Self.defaultHotKeys {
-            if let data = try? JSONEncoder().encode(combo) {
-                defaults.set(data, forKey: key)
-            }
-        }
-        Log.info(.hotKey, "Хоткеи сброшены к дефолтам")
-        NotificationCenter.default.post(name: .customHotKeyChanged, object: nil)
-    }
 
     private func seedDefaultHotKeysIfNeeded() {
         let defaults = UserDefaults.standard

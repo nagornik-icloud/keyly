@@ -43,9 +43,12 @@ final class VoiceRecordingOverlayController: VoiceRecordingOverlayPresenting {
         // a modal dialog demanding attention. Such a mode was never intended.
         // Near the caret the pill is COMPACT: a full-size one would cover the line
         // the user is dictating into, i.e. hide exactly what it is shown for.
+        // Read the same way the live indicator reads it (`RealtimeIndicatorController`).
+        let showTimer = UserDefaults.standard.object(forKey: SettingsKeys.voiceIndicatorShowTimer) as? Bool ?? true
         let content = VoiceRecordingView(elapsedProvider: elapsedProvider,
                                          onCancel: onCancel,
                                          compact: true,
+                                         showTimer: showTimer,
                                          state: state)
         // Margin around the capsule for the shadow: a window exactly the capsule's size clips the blur,
         // and a straight edge shows where it is clipped: dark corners with sharp

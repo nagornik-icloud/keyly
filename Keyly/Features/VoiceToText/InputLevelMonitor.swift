@@ -66,7 +66,15 @@ final class InputLevelMonitor: ObservableObject {
 
         let newEngine = AVAudioEngine()
         let input = newEngine.inputNode
-        AudioInputDevices.applySelected(to: input)
+        // Listen to the input the recording will REALLY use. Only live typing records from the
+        // selected microphone; the other methods record with `AVAudioRecorder` from the system
+        // input. The meter used to follow the selected one in every method — "sound detected"
+        // from a headset that the dictation would never record.
+        let method = VoiceRecognitionMode.resolved(
+            stored: UserDefaults.standard.string(forKey: SettingsKeys.voiceRecognitionMode))
+        if method.isLive {
+            AudioInputDevices.applySelected(to: input)
+        }
         let format = input.outputFormat(forBus: 0)
         guard format.sampleRate > 0 else { return }
 

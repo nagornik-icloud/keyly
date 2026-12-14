@@ -17,16 +17,19 @@ struct BareKeyNoticeView: View {
 
     var body: some View {
         Label {
-            Text(message)
-                .font(Theme.Typography.caption)
-                .foregroundStyle(Theme.Colors.fgMuted)
-                .fixedSize(horizontal: false, vertical: true)
-                .multilineTextAlignment(.leading)
+            // The plates' text width (toast, badge) — one measure for a short message in the
+            // product, not a 360 of its own — and lines evened out: under a plain cap the second
+            // line was a two-word tail.
+            BalancedWidthLayout(maxWidth: ToastShell.maxTextWidth) {
+                Text(message)
+                    .font(Theme.Typography.caption)
+                    .foregroundStyle(Theme.Colors.fgMuted)
+                    .multilineTextAlignment(.leading)
+            }
         } icon: {
             Image(systemName: "info.circle")
                 .font(.system(size: 11))
                 .foregroundStyle(Theme.Colors.warning)
         }
-        .frame(maxWidth: 360, alignment: .leading)
     }
 }

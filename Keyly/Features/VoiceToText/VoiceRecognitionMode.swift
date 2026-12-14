@@ -18,13 +18,16 @@ enum VoiceRecognitionMode: String, CaseIterable, Codable {
     /// something right after installation, not after setting up a key.
     static let `default`: VoiceRecognitionMode = .onDevice
 
+    /// The method from the stored setting; nothing stored (or an unknown value) is the default.
+    static func resolved(stored: String?) -> VoiceRecognitionMode {
+        VoiceRecognitionMode(rawValue: stored ?? "") ?? .default
+    }
+
     var needsAPIKey: Bool { self != .onDevice }
     var isLive: Bool { self == .cloudLive }
 
-    /// Models physically incapable of streaming recognition. `whisper-1` is the only one in our
-    /// catalog, and it used to SILENTLY disable live typing: the user saw the setting on, while
-    /// the product behaved as if it were off.
-    static let modelsWithoutLive: Set<String> = ["whisper-1"]
+    // There is no "models without live" list any more: live typing never used the selected file
+    // model (`RecognitionModelPlan`), so a stored `whisper-1` has nothing to do with it.
 }
 
 /// Placement of the recording indicator.
@@ -58,6 +61,12 @@ enum VoiceLanguage: String, CaseIterable, Codable {
     case en
 
     static let `default`: VoiceLanguage = .auto
+
+    /// The language from settings — one read for the file path, the live stream and the try-out.
+    /// It used to be read only by the live stream, so "English" changed nothing in "Insert all at once".
+    static var stored: VoiceLanguage {
+        VoiceLanguage(rawValue: UserDefaults.standard.string(forKey: SettingsKeys.voiceLanguage) ?? "") ?? .default
+    }
 
     /// Code for the API. `nil` means don't send the parameter at all: models detect the language
     /// themselves, and a forced code on mixed ru/en speech hurts the result more than it helps.

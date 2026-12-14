@@ -38,12 +38,12 @@ enum VitrinaOverlayShots {
             ("vitrina-pill-recording",
              AnyView(VoiceRecordingView(elapsedProvider: { 7 }, onCancel: {}, state: recording))),
             ("vitrina-badge-fixing",
-             AnyView(BadgeView(text: BadgeText.fixing, kind: .progress, snapshot: true))),
+             AnyView(BadgeView(BadgeText.fixing, snapshot: true))),
         ]
         // The cheatsheet as the phone close-up: rows come from the product's own builder over the
         // seeded demo stores, not from the catalog fixture (that one lists a real user's apps).
         // No shadow padding — on a phone every point of width costs text size.
-        let cheatsheet = AnyView(CheatsheetView(rows: CheatsheetRows.build(), snapshot: true))
+        let cheatsheet = AnyView(CheatsheetView(sections: CheatsheetRows.build(), snapshot: true))
         for (id, view, pad) in shots.map({ ($0.0, $0.1, Theme.Elevation.pillShadowMargin) })
             + [("vitrina-cheatsheet", cheatsheet, CGFloat(1))] {
             let content = view

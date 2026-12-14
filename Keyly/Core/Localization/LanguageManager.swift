@@ -53,6 +53,12 @@ final class LanguageManager: ObservableObject {
         AppLanguage.resolve(language, systemPreferred: Locale.preferredLanguages)
     }
 
+    /// Locale of the chosen language — for everything formatted outside the catalog
+    /// (plural forms, size units such as "GB").
+    var locale: Locale {
+        effective.localeCode.map(Locale.init(identifier:)) ?? .current
+    }
+
     func set(_ newLanguage: AppLanguage) {
         language = newLanguage
     }
@@ -81,7 +87,13 @@ extension String {
     @MainActor var loc: String { LanguageManager.shared.string(self) }
 
     /// With substitution: `"voice.recorded".loc(3)`.
+    ///
+    /// The locale is the CHOSEN language, not the system one: a catalog plural (Russian has
+    /// one/few/many forms) picks its form by the locale passed here. Without it the system language
+    /// decides, and Russian strings on an English system came out with the wrong noun form after
+    /// "5" — the English rule knows only one/other (checked on the compiled catalog).
     @MainActor func loc(_ arguments: CVarArg...) -> String {
-        String(format: LanguageManager.shared.string(self), arguments: arguments)
+        let manager = LanguageManager.shared
+        return String(format: manager.string(self), locale: manager.locale, arguments: arguments)
     }
 }

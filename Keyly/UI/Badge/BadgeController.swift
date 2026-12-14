@@ -7,7 +7,10 @@ protocol BadgePresenting: AnyObject {
     /// `caretRect` is the caret rectangle already known to the caller (AX coordinates). Passing
     /// it is mandatory if the feature has just run `CaretProbe.resolve`: otherwise the controller
     /// repeats the whole tree walk (up to ~0.28 s on the main actor) for the same position.
-    func showBadge(_ text: String, kind: BadgeView.Kind, caretRect: CGRect?)
+    ///
+    /// The look and the time on screen come WITH the message (`BadgeMessage`, table in `BadgeText`):
+    /// a caller names what happened, not how it should look.
+    func showBadge(_ message: BadgeMessage, caretRect: CGRect?)
     func hideBadge()
     /// Hide the badge ONLY if this exact kind is currently shown.
     ///
@@ -18,16 +21,17 @@ protocol BadgePresenting: AnyObject {
 }
 
 extension BadgePresenting {
-    func showBadge(_ text: String, kind: BadgeView.Kind) {
-        showBadge(text, kind: kind, caretRect: nil)
+    func showBadge(_ message: BadgeMessage) {
+        showBadge(message, caretRect: nil)
     }
 }
 
 /// The badge window.
 ///
 /// Three decisions, each learned the hard way:
-/// - **Anchored to the caret**, falling back to the menu bar icon. The old "next to the mouse cursor"
-///   was dropped: when working from the keyboard the mouse is nowhere near where the user is looking.
+/// - **Top center of the screen**, the same spot as the recording pill and the toast (at the
+///   caret they always covered something). `caretRect` is accepted but not used
+///   for the position; the old "next to the mouse cursor" was dropped earlier.
 /// - **The window ignores the mouse** (`ignoresMouseEvents`): a clickable badge eats the user's next
 ///   click. It closes on a timer and on Esc, not on click.
 /// - **Doesn't activate the app** (`.nonactivatingPanel`, no `makeKey`): otherwise the badge steals
@@ -50,18 +54,9 @@ final class BadgeController: BadgePresenting {
     /// `orderOut` on the new badge and hides it.
     private var generation = 0
 
-    /// A regular message stays 2–3 s, an error longer (~5 s).
-    private static let infoDuration: TimeInterval = 2.5
-    private static let warningDuration: TimeInterval = 5.0
-    /// Progress stays until explicitly removed — but not forever: if the feature crashed and forgot
-    /// to hide the badge, it must not stay on screen until restart.
-    private static let progressDuration: TimeInterval = 30.0
-
-    // The ceiling was raised along with the font size: at 14pt the old 320 would cut lines
-    // that fit at 12pt.
-    private static let maxWidth: CGFloat = 380
-
-    func showBadge(_ text: String, kind: BadgeView.Kind, caretRect: CGRect? = nil) {
+    func showBadge(_ message: BadgeMessage, caretRect: CGRect? = nil) {
+        let text = message.text
+        let kind = message.kind
         hideTask?.cancel()
         generation += 1
         let token = generation
@@ -75,7 +70,7 @@ final class BadgeController: BadgePresenting {
             Log.warn(.ui, "Бейдж: строка \(text.count) симв. > \(BadgeView.maxCharacters) — будет обрезана, нужен тост")
         }
 
-        let view = BadgeView(text: text, kind: kind)
+        let view = BadgeView(message)
         let panel = existingPanel()
         let host: NSHostingView<BadgeView>
         if let existing = hosting {
@@ -114,12 +109,7 @@ final class BadgeController: BadgePresenting {
         }
 
         installEscMonitor()
-        let duration: TimeInterval
-        switch kind {
-        case .info:     duration = Self.infoDuration
-        case .warning:  duration = Self.warningDuration
-        case .progress: duration = Self.progressDuration
-        }
+        let duration = message.duration
         let task = DispatchWorkItem { [weak self] in
             guard let self, self.generation == token else { return }
             self.hideBadge()
@@ -179,16 +169,17 @@ final class BadgeController: BadgePresenting {
     }
 
     /// Window size = plate + room for the shadow on all sides. There is NO minimum width: on a short
-    /// line ("Done") it produced dead space on the right.
+    /// line ("Done") it produced dead space on the right. The ceiling is the plate's own
+    /// (`BadgeView.maxPlateWidth`): a cap of the window's own — 380pt — was 52pt narrower than the
+    /// plate at the largest text and would cut it.
     private func fittingSize(of hosting: NSHostingView<BadgeView>) -> CGSize {
         hosting.layoutSubtreeIfNeeded()
         let fitted = hosting.fittingSize
-        return CGSize(width: min(ceil(fitted.width), Self.maxWidth + 2 * Theme.Elevation.pillShadowMargin),
+        return CGSize(width: min(ceil(fitted.width), BadgeView.maxPlateWidth + 2 * Theme.Elevation.pillShadowMargin),
                       height: ceil(fitted.height))
     }
 
-    /// Position: under the caret, otherwise under the menu bar icon, otherwise top center of the screen.
-    /// Always clamped to the visible area — otherwise a plate near a caret at the bottom of the screen slides off.
+    /// Position: top center of the screen, clamped to the visible area.
     ///
     /// Coordinates are computed for the PLATE, and the window is larger by `shadowMargin` on all
     /// sides — so the window origin is offset by that margin.

@@ -3,7 +3,7 @@ import AppKit
 import Carbon.HIToolbox
 import OSLog
 
-/// Manual runtime check of `CaretProbe` without running a feature. Enabled with `KEYLY_CARET_DEBUG=1`
+/// Manual runtime check of `CaretProbe` and the field gate (`InputFieldCheck`) without running a feature. Enabled with `KEYLY_CARET_DEBUG=1`
 /// (Xcode → scheme → Run → Arguments → Environment). DEBUG only. Two passive triggers:
 ///
 /// 1. **⌃⌥⌘P** over a field — forces one verdict on demand. BUT: over a secure field (password) macOS
@@ -69,6 +69,11 @@ enum CaretProbeDebug {
         let r = CaretProbe.resolve(context: "debug")
         let rect = r.caretRect.map { "\(Int($0.origin.x)),\(Int($0.origin.y)) \(Int($0.width))×\(Int($0.height))" } ?? "nil"
         log.notice("\(marker, privacy: .public) \(String(describing: r.confidence), privacy: .public) | editable=\(r.isEditable) | caret=\(rect, privacy: .public) | \(r.signals.joined(separator: " | "), privacy: .public)")
+        // The strict field check of layout switch and typo fix, on the same focus.
+        let typed = InputMonitor.shared.recentlyTypedCharacters(count: 64, maxGap: 2.0)
+        let layout = InputFieldCheck.evaluate(.layoutSwitch, typed: typed)
+        let fix = InputFieldCheck.evaluate(.errorFix, typed: typed)
+        log.notice("\(marker, privacy: .public) gate layout=\(layout.summary, privacy: .public) || errorFix=\(String(describing: fix.verdict), privacy: .public)")
         if beep { NSSound.beep() }
     }
 }

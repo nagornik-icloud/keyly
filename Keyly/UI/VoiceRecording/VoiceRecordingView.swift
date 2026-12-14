@@ -13,6 +13,9 @@ struct VoiceRecordingView: View {
     let onCancel: () -> Void
     /// Kept for call-site compatibility: the look is now the same for both positions.
     var compact: Bool = false
+    /// "Show timer" from the voice screen. Only the live indicator used to read it: on this plate
+    /// ("On this Mac", "Insert all at once" — the default methods) the timer stayed when turned off.
+    var showTimer: Bool = true
     /// Pill phase. Lives outside: "processing" continues after the recording
     /// is closed, so the look must not be tied to the session.
     @ObservedObject var state: VoiceOverlayState
@@ -30,21 +33,10 @@ struct VoiceRecordingView: View {
             // and this was the only overlay in the product with its own horizontal padding.
             .padding(.horizontal, Theme.Space.l)
             .padding(.vertical, Theme.Space.m)
-            // NO border: a light edge was rejected as visually noisy, so the
-            // SHADOW holds the shape. That is why the shadow is more noticeable than the shared one, denser and wider; otherwise
-            // a borderless capsule loses its edge. A deliberate trade-off: a border measured
-            // >= 3:1 against all backdrops, a shadow cannot reach that number, but the
-            // borderless look was chosen after seeing it live.
-            .background(
-                Capsule()
-                    .fill(Theme.Elevation.fill)
-                    .shadow(color: .black.opacity(Theme.Elevation.pillShadowOpacity),
-                            radius: Theme.Elevation.pillShadowRadius,
-                            y: Theme.Elevation.pillShadowY)
-                    .shadow(color: .black.opacity(Theme.Elevation.pillContactOpacity),
-                            radius: Theme.Elevation.pillContactRadius,
-                            y: Theme.Elevation.pillContactY)
-            )
+            // NO edge: the shadow holds the shape — the recipe shared with the badge and the toast
+            // (`keylyPillPlate`). A thin gray edge was tried twice and rejected both times once seen
+            // live: it reads as an outline, not as a floating plate.
+            .keylyPillPlate()
             .animation(KeylyMotion.emphasis, value: state.phase)
             .onReceive(Timer.publish(every: 1, on: .main, in: .common).autoconnect()) { value in
                 now = value
@@ -83,18 +75,19 @@ struct VoiceRecordingView: View {
             // full fg and its weight took over the pill, even though the main thing there is the wave: it
             // alone answers "can they hear me?". Now it is 12 medium in fgMuted,
             // roughly the weight of the red dot on the left: dot · WAVE · timer.
-            Text(timerText)
-                .font(Theme.Typography.mono(12, .medium))
-                .foregroundStyle(Theme.Colors.fgMuted)
-                .monospacedDigit()
-                // Without this the timer wraps per character into a column, and the capsule
-                // collapses into a circle: the pill has no set width.
-                .fixedSize()
-            // There is NO "esc to cancel" caption here: seen live, it was
-            // judged clutter. The exit itself works and stays: Esc cancels the operation via
-            // OperationGate; the caption was removed, not the mechanism. The pill hangs over another window
-            // and should stay minimal.
-            // The hint is kept for VoiceOver in `accessibilityHint` below.
+            if showTimer {
+                Text(timerText)
+                    .font(Theme.Typography.mono(12, .medium))
+                    .foregroundStyle(Theme.Colors.fgMuted)
+                    .monospacedDigit()
+                    // Without this the timer wraps per character into a column, and the capsule
+                    // collapses into a circle: the pill has no set width.
+                    .fixedSize()
+            }
+            // There is NO "stop / Esc to cancel" caption, in this row or under it: seen live, it was
+            // judged clutter twice (a caption here, then a hint row on the first recordings). The
+            // pill only says that recording is on. Esc still cancels via OperationGate, and
+            // VoiceOver keeps the hint in `accessibilityHint` above.
         }
         .frame(height: VoiceWave.height)
     }

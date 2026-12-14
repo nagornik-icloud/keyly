@@ -25,6 +25,26 @@ enum ModuleAttention: Equatable {
         return .none
     }
 
+    /// A built-in module, judged by the same reason its header pill and its Overview row show
+    /// (`moduleWarningText`): the sidebar used to know only "shortcut" and "key", so a voice with
+    /// the model not downloaded had a yellow pill and row and no dot.
+    static func resolve(isEnabled: Bool, hasBlocker: Bool) -> ModuleAttention {
+        guard isEnabled else { return .disabled }
+        return hasBlocker ? .incomplete : .none
+    }
+
+    /// The dot of a sidebar row that stands for several functions: "Layout & typos" (two cards)
+    /// and "Custom commands" (every command).
+    ///
+    /// "Incomplete" outranks "off" here, unlike inside one module: off is a choice the person
+    /// made, incomplete is something on that silently does nothing — the thing worth a look.
+    /// With layout switched off and typos missing a key, the row must point at the key.
+    static func worst(_ states: [ModuleAttention]) -> ModuleAttention {
+        if states.contains(.incomplete) { return .incomplete }
+        if states.contains(.disabled) { return .disabled }
+        return .none
+    }
+
     /// Catalog key for the label. The label must differ just like the color: otherwise the
     /// distinction lives only in color and is lost on anyone who can't tell colors apart.
     var labelKey: String? {

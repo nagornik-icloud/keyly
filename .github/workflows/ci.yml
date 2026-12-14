@@ -2,8 +2,11 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    # release/** — the release branch is checked here before main moves, so the README that
+    # goes live with main has already built and passed its tests.
+    branches: [main, 'release/**']
   pull_request:
+  workflow_dispatch:
 
 jobs:
   build-and-test:

@@ -4,16 +4,18 @@ import SwiftUI
 @MainActor
 protocol RealtimeIndicatorPresenting: AnyObject {
     func showRealtimeIndicator(session: RealtimeVoiceSession,
-                               elapsedProvider: @escaping () -> Int)
+                               elapsedProvider: @escaping () -> Int,
+                               placement: VoiceIndicatorPlacement)
     /// Dictation ended, processing is running. The indicator STAYS and changes its look.
     func markRealtimeIndicatorProcessing()
     func hideRealtimeIndicator()
 }
 
-/// Indicator of an active realtime recording: a capsule at top center of the screen,
-/// slightly below the menu bar. The window spans the full width of the visible area; the
-/// capsule itself is centered by SwiftUI, so it stays exactly centered
-/// at any width (timer, status change and wave change the width on the fly).
+/// Indicator of an active realtime recording: a capsule where the person put the recording
+/// indicator (top center by default, bottom center, top right). The window spans the whole visible
+/// area; the capsule is placed in it by SwiftUI alignment, so it stays in place at any width
+/// (timer, status change and wave change the width on the fly). It used to be pinned to top
+/// center whatever the setting said.
 /// Transparent to the mouse (`ignoresMouseEvents`); stopping is hotkey-only.
 @MainActor
 final class RealtimeIndicatorController: RealtimeIndicatorPresenting {
@@ -25,11 +27,14 @@ final class RealtimeIndicatorController: RealtimeIndicatorPresenting {
     private var spaceObserver: NSObjectProtocol?
     private let showDuration: TimeInterval = 0.28
     private let hideDuration: TimeInterval = 0.22
-    /// Capsule offset from the top edge of the visible area (below the menu bar).
+    /// Capsule offset from the edge of the visible area (below the menu bar, above the Dock).
     private let topInset: CGFloat = 8
+    /// Whether this indicator holds the top slot: only top placements push toasts down.
+    private var holdsTopSlot = false
 
     func showRealtimeIndicator(session: RealtimeVoiceSession,
-                               elapsedProvider: @escaping () -> Int) {
+                               elapsedProvider: @escaping () -> Int,
+                               placement: VoiceIndicatorPlacement) {
         guard let screen = NSScreen.main ?? NSScreen.screens.first else { return }
 
         let showTimer = UserDefaults.standard.object(forKey: SettingsKeys.voiceIndicatorShowTimer) as? Bool ?? true
@@ -39,7 +44,8 @@ final class RealtimeIndicatorController: RealtimeIndicatorPresenting {
             session: session,
             elapsedProvider: elapsedProvider,
             showTimer: showTimer,
-            topInset: topInset,
+            placement: placement,
+            inset: topInset,
             state: state
         )
         let hosting = NSHostingView(rootView: content)
@@ -73,12 +79,17 @@ final class RealtimeIndicatorController: RealtimeIndicatorPresenting {
 
         window?.close()
         window = panel
-        // The capsule sits at the top center of this full-width window: the top is taken, and a toast
-        // must go below it, not underneath it (see TopCenterOverlaySlot).
-        TopCenterOverlaySlot.occupy(height: RealtimeIndicatorView.capsuleHeight + topInset)
+        // A capsule at the top takes the top: a toast must go below it, not underneath it (see
+        // TopCenterOverlaySlot). At the bottom there is nothing to move the toast away from.
+        if placement == .bottomCenter {
+            releaseTopSlot()
+        } else {
+            TopCenterOverlaySlot.occupy(height: RealtimeIndicatorView.capsuleHeight + topInset)
+            holdsTopSlot = true
+        }
         watchSpaceChange()
 
-        Log.info(.ui, "VoiceIndicator: show top-center timer=\(showTimer) screen=\(NSStringFromRect(screen.frame))")
+        Log.info(.ui, "VoiceIndicator: show \(placement.rawValue) timer=\(showTimer) screen=\(NSStringFromRect(screen.frame))")
     }
 
     func markRealtimeIndicatorProcessing() {
@@ -112,7 +123,7 @@ final class RealtimeIndicatorController: RealtimeIndicatorPresenting {
             NSWorkspace.shared.notificationCenter.removeObserver(spaceObserver)
         }
         spaceObserver = nil
-        TopCenterOverlaySlot.release()
+        releaseTopSlot()
         guard let window else { return }
         self.window = nil
         NSAnimationContext.runAnimationGroup({ context in
@@ -126,17 +137,36 @@ final class RealtimeIndicatorController: RealtimeIndicatorPresenting {
     }
 }
 
-/// Full-width container: the capsule is pinned to the top and centered
-/// horizontally. `alignment: .top` on a ZStack = top + horizontal center.
+extension RealtimeIndicatorController {
+    /// Releases the top slot ONLY if this indicator took it: the batch plate shares the slot, and an
+    /// unconditional release would let a toast slide under a plate that is still showing.
+    fileprivate func releaseTopSlot() {
+        guard holdsTopSlot else { return }
+        TopCenterOverlaySlot.release()
+        holdsTopSlot = false
+    }
+}
+
+/// Container over the whole visible area: the capsule sits where the placement says —
+/// `alignment` on a ZStack gives top/bottom center or the top-right corner.
 private struct RealtimeIndicatorRootView: View {
     @ObservedObject var session: RealtimeVoiceSession
     let elapsedProvider: () -> Int
     let showTimer: Bool
-    let topInset: CGFloat
+    let placement: VoiceIndicatorPlacement
+    let inset: CGFloat
     @ObservedObject var state: VoiceOverlayState
 
+    private var alignment: Alignment {
+        switch placement {
+        case .topCenter:    return .top
+        case .bottomCenter: return .bottom
+        case .topTrailing:  return .topTrailing
+        }
+    }
+
     var body: some View {
-        ZStack(alignment: .top) {
+        ZStack(alignment: alignment) {
             Color.clear
             RealtimeIndicatorView(
                 session: session,
@@ -144,9 +174,11 @@ private struct RealtimeIndicatorRootView: View {
                 showTimer: showTimer,
                 state: state
             )
-            .padding(.top, topInset)
+            .padding(placement == .bottomCenter ? .bottom : .top, inset)
+            // Top right: the same distance from the edge as the batch plate (`plateOrigin`).
+            .padding(.trailing, placement == .topTrailing ? Theme.Space.l : 0)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: alignment)
     }
 }
 

@@ -52,7 +52,7 @@ final class SnippetService {
             guard CaretProbe.resolve(context: "snippet").isField else {
                 ClipboardManager.write(expansion.text)
                 Log.warn(.snippets, "Сниппет не вставлен: нет поля ввода — текст в буфере")
-                badgePresenter?.showBadge(BadgeText.noFieldBuffered, kind: .warning)
+                badgePresenter?.showBadge(BadgeText.noFieldBuffered)
                 return
             }
             await TextInjector.paste(expansion.text, source: .combinedSession,
@@ -82,7 +82,11 @@ final class SnippetService {
         // The separator goes AFTER the paste and BEFORE input suppression is lifted: otherwise
         // it either lands before the text or gets mixed into live typing.
         if let separator {
-            TextInjector.type(String(separator), source: .combinedSession)
+            switch Snippet.TriggerMode.replay(for: separator) {
+            case .text(let text): TextInjector.type(text, source: .combinedSession)
+            case .returnKey:      await TextInjector.sendKey(CGKeyCode(kVK_Return), source: .combinedSession)
+            case .tabKey:         await TextInjector.sendKey(CGKeyCode(kVK_Tab), source: .combinedSession)
+            }
         }
         // Caret AFTER the separator: otherwise the separator would land at the cursor position,
         // i.e. in the middle of the text just inserted.
@@ -101,7 +105,7 @@ final class SnippetService {
     private func allowsInsertion(_ snippet: Snippet) -> Bool {
         guard CaretProbe.isSecureNow() else { return true }
         Log.warn(.snippets, "Сниппет не вставлен: защищённое поле")
-        badgePresenter?.showBadge(CaretProbe.secureInputLooksStuck() ? BadgeText.secureStuck : BadgeText.secureField, kind: .warning)
+        badgePresenter?.showBadge(CaretProbe.secureInputLooksStuck() ? BadgeText.secureStuck : BadgeText.secureField)
         return false
     }
 }

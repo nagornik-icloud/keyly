@@ -95,16 +95,44 @@ enum SnippetSearch {
 
     /// Which snippet fires for the typed tail — the **LONGEST** matching trigger.
     /// List order doesn't matter: otherwise drag-reordering would silently change behavior.
-    static func matchByLongestTrigger(typed: String, in snippets: [Snippet]) -> (Snippet, String)? {
+    ///
+    /// `wholeWord` — the trigger must also START a word (`startsWord`), not just end the tail.
+    static func matchByLongestTrigger(typed: String, in snippets: [Snippet],
+                                      wholeWord: Bool = false) -> (Snippet, String)? {
         var best: (snippet: Snippet, trigger: String)?
         for snippet in snippets where snippet.isEnabled {
             for trigger in snippet.triggers where !trigger.isEmpty && typed.hasSuffix(trigger) {
+                if wholeWord && !startsWord(trigger, in: typed) { continue }
                 if best == nil || trigger.count > best!.trigger.count {
                     best = (snippet, trigger)
                 }
             }
         }
         return best.map { ($0.snippet, $0.trigger) }
+    }
+
+    /// Whether the trigger at the end of `typed` is a word of its own rather than the tail of a
+    /// longer one.
+    ///
+    /// "After a separator" promises not to fire inside a word, but only the END was checked: the
+    /// separator closes the word, nothing looked at where it began. So "gmail " fired the "mail"
+    /// snippet and left "g" plus the snippet text in someone else's document.
+    ///
+    /// A word starts at the beginning of the typed text or after anything that is not a letter or
+    /// a digit (space, punctuation, a bracket). A trigger that itself begins with such a character
+    /// (";sig", "@@em") already marks its own start, so what stands before it does not matter.
+    ///
+    /// `typed` must reach at least one character further back than the trigger when there is
+    /// one — the caller widens its window for that; a trigger at the very start is a word start.
+    static func startsWord(_ trigger: String, in typed: String) -> Bool {
+        guard let first = trigger.first, typed.hasSuffix(trigger) else { return false }
+        if !isWordCharacter(first) { return true }
+        guard let before = typed.dropLast(trigger.count).last else { return true }
+        return !isWordCharacter(before)
+    }
+
+    private static func isWordCharacter(_ character: Character) -> Bool {
+        character.isLetter || character.isNumber
     }
 
     /// Match that respects the trigger MODE.
@@ -122,7 +150,7 @@ enum SnippetSearch {
         if let justTyped, Snippet.TriggerMode.separators.contains(justTyped) {
             let beforeSeparator = String(typed.dropLast())
             let cohort = snippets.filter { $0.triggerMode == .afterSeparator }
-            if let hit = matchByLongestTrigger(typed: beforeSeparator, in: cohort) {
+            if let hit = matchByLongestTrigger(typed: beforeSeparator, in: cohort, wholeWord: true) {
                 return (hit.0, hit.1, justTyped)
             }
             return nil
@@ -147,20 +175,28 @@ enum SnippetSearch {
     /// one starts with the new one.
     static func triggerIsAllowed(_ trigger: String, existing: [Snippet],
                                  excluding snippetId: UUID?) -> Bool {
+        conflictingTrigger(for: trigger, existing: existing, excluding: snippetId) == nil
+    }
+
+    /// The existing trigger that forbids this one (same or overlapping), as it is spelled in its
+    /// snippet; `nil` — allowed. The import from macOS names it to the user, the editor only needs
+    /// the yes/no of `triggerIsAllowed`: one rule, two answers.
+    static func conflictingTrigger(for trigger: String, existing: [Snippet],
+                                   excluding snippetId: UUID?) -> String? {
         let candidate = trigger.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard candidate.count >= 2 else { return true }   // short ones are filtered by a separate rule
+        guard candidate.count >= 2 else { return nil }   // short ones are filtered by a separate rule
 
         for snippet in existing where snippet.id != snippetId {
             for other in snippet.triggers {
                 let existingTrigger = other.lowercased()
                 guard !existingTrigger.isEmpty else { continue }
-                if candidate == existingTrigger { return false }
-                if candidate.hasPrefix(existingTrigger) || existingTrigger.hasPrefix(candidate) {
-                    return false
+                if candidate == existingTrigger
+                    || candidate.hasPrefix(existingTrigger) || existingTrigger.hasPrefix(candidate) {
+                    return other
                 }
             }
         }
-        return true
+        return nil
     }
 
     /// Could the typed trigger be the START of another, longer one?

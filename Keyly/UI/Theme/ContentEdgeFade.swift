@@ -13,6 +13,10 @@ import SwiftUI
 ///
 /// The gradient is drawn ON TOP of content and does not catch the mouse: clickable rows live under it.
 struct ContentEdgeFade: ViewModifier {
+    /// The color the content fades into: the surface right under the scroll view. The window
+    /// fades into its background; the result panel into its own plate fill.
+    var color: Color = Theme.Colors.bg
+
     /// Fade height.
     ///
     /// It was 20pt, and the gradient was reported as invisible. Measuring a real window
@@ -23,7 +27,7 @@ struct ContentEdgeFade: ViewModifier {
     /// The color stays THE BACKGROUND COLOR, not darker: a band darker than the background was
     /// already rejected ("a foreign black bar"). Visibility comes from length, not
     /// darkening — over empty space the band is still not visible at all.
-    private let fade: CGFloat = 44
+    var fade: CGFloat = 44
 
     /// Whether we have scrolled away from the very top. The top fade is needed ONLY then.
     ///
@@ -33,35 +37,69 @@ struct ContentEdgeFade: ViewModifier {
     /// continued below it.
     @State private var scrolledFromTop = false
 
+    /// Whether some content is still below the bottom edge. The bottom fade is needed ONLY then —
+    /// the same rule as the top one, the band means "there is more". Always on, it lay over the
+    /// pinned "Bring over macOS text replacements" row under the snippet list, where there was
+    /// nothing to scroll: the action looked switched off (2.3:1 contrast). That is also why the
+    /// modifier sits on each scroll view, not on the whole window: the band belongs to what
+    /// scrolls, not to what is pinned below it.
+    @State private var moreBelow = false
+
     func body(content: Content) -> some View {
         content
-            .onScrollGeometryChange(for: Bool.self) { geo in
+            .onScrollGeometryChange(for: EdgeState.self) { geo in
                 // At REST `contentOffset.y` equals MINUS the top inset, not zero: the inset comes
                 // from the window safe area and `contentMargins` (24pt). Comparing with
                 // "+ insets.top" required scrolling TWO insets (~100pt) before the top fade
                 // turned on — exactly the observed bug: the header already cut off by the edge,
                 // and no gradient yet. Zero is offset + inset.
                 //
+                // Below: the content's own height against the bottom of the VISIBLE rect. Not
+                // `contentOffset + containerSize`: the container excludes the content margins, and
+                // that sum put the edge 48pt too high (measured offscreen: 500pt frame, 24pt margins
+                // → container 452, visible rect −24…476). Content that ends inside the bottom margin
+                // is all on screen — no band.
+                //
                 // 2pt margin: a fractional offset when scrolling stopped caused flicker.
-                geo.contentOffset.y + geo.contentInsets.top > 2
-            } action: { _, isAway in
-                scrolledFromTop = isAway
+                EdgeState(away: geo.contentOffset.y + geo.contentInsets.top > 2,
+                          below: geo.contentSize.height - geo.visibleRect.maxY > 2)
+            } action: { _, state in
+                scrolledFromTop = state.away
+                moreBelow = state.below
             }
             .overlay(alignment: .top) {
-                band(top: true)
+                EdgeFadeBand(color: color, height: fade, edge: .top)
                     .opacity(scrolledFromTop ? 1 : 0)
                     .animation(KeylyMotion.standard, value: scrolledFromTop)
             }
-            .overlay(alignment: .bottom) { band(top: false) }
+            .overlay(alignment: .bottom) {
+                EdgeFadeBand(color: color, height: fade, edge: .bottom)
+                    .opacity(moreBelow ? 1 : 0)
+                    .animation(KeylyMotion.standard, value: moreBelow)
+            }
     }
 
-    private func band(top: Bool) -> some View {
+    private struct EdgeState: Equatable {
+        let away: Bool
+        let below: Bool
+    }
+}
+
+/// The band itself: from the surface color at the edge to transparent. Shared by the scrolling
+/// modifier and by renders without a scroll view (`ImageRenderer` draws none), so a QA frame shows
+/// the same band the product draws.
+struct EdgeFadeBand: View {
+    let color: Color
+    let height: CGFloat
+    let edge: VerticalEdge
+
+    var body: some View {
         LinearGradient(
-            colors: [Theme.Colors.bg, Theme.Colors.bg.opacity(0)],
-            startPoint: top ? .top : .bottom,
-            endPoint: top ? .bottom : .top
+            colors: [color, color.opacity(0)],
+            startPoint: edge == .top ? .top : .bottom,
+            endPoint: edge == .top ? .bottom : .top
         )
-        .frame(height: fade)
+        .frame(height: height)
         // The WINDOW EDGE, not the safe area — otherwise the gradient fades the wrong border.
         //
         // The app window uses `.fullSizeContentView`: scroll content reaches the very top of the
@@ -71,11 +109,13 @@ struct ContentEdgeFade: ViewModifier {
         //
         // The same class was already caught on the close cross (`OnboardingView.closeButton`):
         // insets match only when measured from the same edge.
-        .ignoresSafeArea(edges: top ? .top : .bottom)
+        .ignoresSafeArea(edges: edge == .top ? .top : .bottom)
         .allowsHitTesting(false)
     }
 }
 
 extension View {
-    func contentEdgeFade() -> some View { modifier(ContentEdgeFade()) }
+    func contentEdgeFade(color: Color = Theme.Colors.bg, fade: CGFloat = 44) -> some View {
+        modifier(ContentEdgeFade(color: color, fade: fade))
+    }
 }

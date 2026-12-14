@@ -20,14 +20,15 @@ enum HotKeyInventory {
         case app(id: UUID)
         case snippet(id: UUID)
 
-        /// Label key for "configured in".
+        /// Label key for "configured in": the sidebar section the row leads to (sections by task).
+        /// Voice reads "Voice / Voice" — its section is named after it, and a name
+        /// of a section that does not exist ("Modules") would send the person nowhere.
         var placeKey: String {
             switch self {
-            // The section, not the module name: the name is already on the first line, and the
-            // second used to repeat it word for word — "Voice / Voice".
-            case .module:                return "sidebar.modules"
+            case .module(.layoutSwitch), .module(.errorFix): return "sidebar.layoutTypos"
+            case .module(.voiceToText):  return "module.voiceToText.title"
             case .undo, .snippetPalette, .cheatsheet: return "sidebar.settings"
-            case .customModule:          return "hotkeys.place.customModule"
+            case .customModule:          return "sidebar.commands"
             case .app:                   return "module.appLauncher.title"
             case .snippet:               return "sidebar.snippets"
             }

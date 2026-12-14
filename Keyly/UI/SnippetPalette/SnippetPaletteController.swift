@@ -144,13 +144,11 @@ final class SnippetPaletteController {
     }
 
     /// Top center, like system search: that is where eyes look for it, not the screen center,
-    /// where the palette would cover what the user is about to paste into.
+    /// where the palette would cover what the user is about to paste into. The rule is shared
+    /// with the cheatsheet (`FloatingPlacement`), so the two panels open in one place.
     private func centerNearTop(_ panel: NSPanel) {
         guard let screen = NSScreen.main ?? NSScreen.screens.first else { return }
-        let visible = screen.visibleFrame
-        let size = panel.frame.size
-        panel.setFrameOrigin(NSPoint(x: visible.midX - size.width / 2,
-                                     y: visible.maxY - size.height - visible.height * 0.18))
+        panel.setFrameOrigin(FloatingPlacement.nearTop(size: panel.frame.size, in: screen.visibleFrame))
     }
 }
 

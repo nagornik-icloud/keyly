@@ -33,6 +33,20 @@ struct TextPolishPromptTests {
         #expect(TextPolishLevel.default.requiresLLM == false)
     }
 
+    /// Splitting into paragraphs is the main job of tidying up. The old rule ("split where the topic clearly changes, keep short text as one
+    /// paragraph") let the model leave a long monologue as one block. Checked on three samples
+    /// with Haiku: the old rule gave 1 paragraph, the mandatory one gives 2–3.
+    @Test("Оба уровня с моделью делят длинный текст на абзацы обязательно")
+    func paragraphsAreMandatory() {
+        for level in [TextPolishLevel.tidy, .rewrite] {
+            let prompt = TextPolishPrompt.system(for: level) ?? ""
+            #expect(prompt.contains("обязательная часть работы"), "\(level.rawValue): абзацы не названы обязательными")
+            #expect(prompt.contains("по 2–4 предложения"), "\(level.rawValue): нет размера абзаца")
+            #expect(prompt.contains("пустой строкой"), "\(level.rawValue): не сказано, чем делить абзацы")
+            #expect(prompt.contains("разбит на абзацы"), "\(level.rawValue): «верни без изменений» снова пропустит сплошной текст")
+        }
+    }
+
     /// The level caption promises "the words stay yours". The prompt must forbid this explicitly;
     /// once it did not, and the level rewrote text that was already good.
     @Test("«Причесать» запрещает менять слова")

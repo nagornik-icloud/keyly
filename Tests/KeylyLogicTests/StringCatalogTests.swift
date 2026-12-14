@@ -80,6 +80,47 @@ struct StringCatalogTests {
         }
     }
 
+    /// Number + noun goes through catalog plural forms (Russian needs one, few and many for 1, 3, 5).
+    /// A missing Russian form does not crash: the string silently falls back to "other", and the
+    /// screen shows the wrong noun form after "5" — exactly the machine-made text the forms were added to remove.
+    @Test("У множественного числа есть все формы: ru one/few/many/other, en one/other")
+    func pluralSubstitutionsHaveEveryForm() throws {
+        let data = try Data(contentsOf: Self.catalogURL)
+        let root = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+        let strings = try #require(root["strings"] as? [String: Any])
+        let required: [String: Set<String>] = ["ru": ["one", "few", "many", "other"], "en": ["one", "other"]]
+        var pluralKeys = 0
+
+        for (key, rawEntry) in strings {
+            guard let entry = rawEntry as? [String: Any],
+                  let localizations = entry["localizations"] as? [String: Any] else { continue }
+            for (language, rawLocalization) in localizations {
+                guard let localization = rawLocalization as? [String: Any],
+                      let substitutions = localization["substitutions"] as? [String: Any] else { continue }
+                pluralKeys += 1
+                let value = ((localization["stringUnit"] as? [String: Any])?["value"] as? String) ?? ""
+                for (name, rawSubstitution) in substitutions {
+                    #expect(value.contains("%#@\(name)@"), "«\(key)» [\(language)] не ссылается на подстановку \(name)")
+                    let forms = (((rawSubstitution as? [String: Any])?["variations"] as? [String: Any])?["plural"]
+                                 as? [String: Any]) ?? [:]
+                    let missing = (required[language] ?? []).subtracting(forms.keys)
+                    #expect(missing.isEmpty, "«\(key)» [\(language)] \(name): нет форм \(missing.sorted())")
+                }
+            }
+        }
+        #expect(pluralKeys > 0, "в каталоге не нашлось ни одной строки с формами числа")
+    }
+
+    /// Abbreviated nouns after a number ("4 pcs.") read as a cash register receipt; the catalog has plural forms for this.
+    @Test("Нет сокращений «шт.» и «прил.» вместо слова")
+    func noCountAbbreviations() throws {
+        let catalog = try load()
+        for (key, entry) in ourKeys(catalog) {
+            let value = entry.localizations?["ru"]?.stringUnit.value ?? ""
+            #expect(!value.contains("шт.") && !value.contains("прил."), "«\(key)»: «\(value)»")
+        }
+    }
+
     @Test("Нет непереведённых заготовок и пробелов по краям")
     func noStubsOrStrayWhitespace() throws {
         let catalog = try load()
@@ -103,7 +144,9 @@ struct StringCatalogTests {
         let catalog = try load()
         // Language names in the picker are written in their own language (Russian in Cyrillic), not "Russian":
         // people look for a familiar word in the list; this is a deliberate exception, not a missing translation.
-        let exceptions: Set<String> = ["voice.language.ru", "language.ru"]
+        // The welcome guide's "before" of the layout example is a word typed in the wrong layout: in
+        // English it is "hello" typed with the Russian layout on — Cyrillic by nature.
+        let exceptions: Set<String> = ["voice.language.ru", "language.ru", "wizard.hello.layout.before"]
 
         for (key, entry) in ourKeys(catalog) where !exceptions.contains(key) {
             let value = entry.localizations?["en"]?.stringUnit.value ?? ""

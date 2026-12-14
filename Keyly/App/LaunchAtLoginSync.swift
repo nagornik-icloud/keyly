@@ -17,7 +17,11 @@ enum LaunchAtLoginSync {
             defaults.set(false, forKey: SettingsKeys.launchAtLogin)   // switch shows the truth
             return
         }
-        guard SMAppService.mainApp.status == .notRegistered else { return }
+        // `.notFound` as well as `.notRegistered`: after an update signed differently macOS can
+        // report the item as not found. Skipping that case left the switch "on" with nothing behind
+        // it, and the Settings screen then turned the person's "on" into "off" on its own.
+        let status = SMAppService.mainApp.status
+        guard status == .notRegistered || status == .notFound else { return }
         do {
             try SMAppService.mainApp.register()
             Log.info(.app, "Launch at login re-registered for this app")

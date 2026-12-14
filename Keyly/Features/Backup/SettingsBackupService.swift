@@ -24,7 +24,9 @@ enum SettingsBackupService {
 
     // MARK: - Export
 
-    static func makeBundle() -> SettingsBundle {
+    /// `includingKeyBindings` — only for the automatic backup: the bindings are this Mac's ids,
+    /// meaningless in an export (see `SettingsBundle.keyBindings`).
+    static func makeBundle(includingKeyBindings: Bool = false) -> SettingsBundle {
         let defaults = UserDefaults.standard
         var flat: [String: String] = [:]
         for key in SettingsBundle.exportedDefaultKeys {
@@ -38,7 +40,8 @@ enum SettingsBackupService {
             snippets: SnippetStore.load(),
             customModules: CustomModuleStore.load(),
             appLaunchShortcuts: AppLauncherStore.shared.shortcuts,
-            defaults: flat
+            defaults: flat,
+            keyBindings: includingKeyBindings ? APIKeyStore.shared.bindingsSnapshot() : nil
         )
     }
 
@@ -81,7 +84,7 @@ enum SettingsBackupService {
     static func apply(_ bundle: SettingsBundle, backingUp: Bool = true) -> ImportOutcome {
         if backingUp {
             do {
-                try write(makeBundle(), to: autoBackupURL)
+                try write(makeBundle(includingKeyBindings: true), to: autoBackupURL)
             } catch {
                 Log.error(.app, "Import cancelled: safety backup could not be written")
                 return .backupFailed
@@ -104,11 +107,20 @@ enum SettingsBackupService {
             }
             defaults.set(typed, forKey: key)
         }
+        // The imported recognition method IS the person's choice. A memory of an earlier automatic
+        // switch (the method chosen before it, and its note) belongs to the state just replaced:
+        // kept, it would let the voice reconciler later "restore" that method over the imported one.
+        defaults.removeObject(forKey: SettingsKeys.voiceChosenRecognitionMode)
+        defaults.removeObject(forKey: SettingsKeys.voiceModeSwitchNote)
 
-        // Module links to API keys are cleared: the file has no keys, and a saved link would
-        // point to a key from another machine.
-        // Reverting to our own backup restores this Mac's state, where the links were valid.
-        if backingUp { APIKeyStore.shared.clearAllSelections() }
+        // Module links to API keys: an export has no keys, so they are cleared — a saved link would
+        // point to a key from another machine. The automatic backup carries this Mac's links, and
+        // reverting to it puts them back; it used to keep whatever the import had left ("not selected").
+        switch KeyBindingsSnapshot.onApply(fileBindings: bundle.keyBindings, isRevert: !backingUp) {
+        case .restore(let bindings): APIKeyStore.shared.restoreBindings(bindings)
+        case .clear:                 APIKeyStore.shared.clearAllSelections()
+        case .keep:                  break
+        }
 
         NotificationCenter.default.post(name: .snippetsChanged, object: nil)
         NotificationCenter.default.post(name: .customAIModulesChanged, object: nil)

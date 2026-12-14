@@ -1,3 +1,4 @@
+import Foundation
 import Testing
 @testable import KeylyLogic
 
@@ -32,8 +33,15 @@ struct DiskSpaceTests {
 
     @Test("Объём форматируется человекочитаемо")
     func formatsHumanReadable() {
-        let text = DiskSpace.format(DiskSpace.modelBytes)
+        let text = DiskSpace.format(DiskSpace.modelBytes, locale: Locale(identifier: "en"))
         #expect(!text.isEmpty)
         #expect(text.rangeOfCharacter(from: .decimalDigits) != nil)
+    }
+
+    @Test("Единицы — на языке, выбранном в Keyly, а не системы: «1 ГБ», а не «1 GB»")
+    func unitsFollowChosenLanguage() {
+        #expect(DiskSpace.format(1_000_000_000, locale: Locale(identifier: "ru")) == "1 ГБ")
+        #expect(DiskSpace.format(312_000_000, locale: Locale(identifier: "ru")) == "312 МБ")
+        #expect(DiskSpace.format(1_000_000_000, locale: Locale(identifier: "en")) == "1 GB")
     }
 }

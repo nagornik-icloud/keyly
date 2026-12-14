@@ -132,7 +132,8 @@ final class RealtimeVoiceSession: ObservableObject {
     }
 
     /// Start. Returns immediately — subscribers get the state via @Published.
-    func start(apiKey: String, model: String, language: String = "ru") {
+    /// `language` — `nil` means "Auto": no language is sent (`RealtimeTranscriptionConfig`).
+    func start(apiKey: String, model: String, language: String?) {
         guard case .idle = state else { return }
         state = .connecting
         completedSegments = []

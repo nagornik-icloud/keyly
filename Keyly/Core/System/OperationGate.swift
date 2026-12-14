@@ -31,6 +31,9 @@ enum OperationGate {
         /// handler here; those that can only "finish and discard the result" poll
         /// `cancelledNow()` between steps instead.
         var onCancel: (() -> Void)?
+        /// What the badge says on Esc, when plain "Cancelled" would mislead about the result
+        /// (live typing: the text is already in the field and stays there).
+        var cancelBadge: BadgeMessage?
         private var released = false
         init(kind: Kind) { self.kind = kind }
         func release() {
@@ -54,7 +57,7 @@ enum OperationGate {
     static func begin(_ kind: Kind) -> Token? {
         if let current {
             Log.warn(.app, "OperationGate: занято (\(current.kind.rawValue)), отклонено: \(kind.rawValue)")
-            badgePresenter?.showBadge(BadgeText.alreadyBusy, kind: .warning)
+            badgePresenter?.showBadge(BadgeText.alreadyBusy)
             return nil
         }
         let token = Token(kind: kind)
@@ -87,10 +90,14 @@ enum OperationGate {
 
     // MARK: - Esc
 
-    /// The monitor is GLOBAL and observe-only: Esc still reaches the app under the cursor.
-    /// Swallowing it with a tap is not allowed — Esc closes other apps' modals and exits editor
-    /// modes, and taking it away for the whole network request would break the user's work
-    /// more than it helps ours.
+    /// The monitors are observe-only: for typo fixing, modules and the rest, Esc still reaches the
+    /// app under the cursor. Esc closes other apps' modals and exits editor modes, and taking it
+    /// away for the whole network request would break the user's work more than it helps ours.
+    ///
+    /// DICTATION is the exception, and it lives in the key tap, not here: there the press is
+    /// swallowed (`EscSwallowPolicy`) — cancelling a recording must not also throw the user out of
+    /// full screen. A swallowed press never reaches these monitors, so the tap reports it through
+    /// `cancelFromKeyTap()`; when the tap is down, the monitors below still cancel as before.
     /// The local monitor covers the case when the frontmost app is US.
     ///
     /// By design `addGlobalMonitorForEvents` gets no events while our own window is active: the
@@ -98,14 +105,24 @@ enum OperationGate {
     /// monitors cover both sides.
     private static var localEscMonitor: Any?
 
+    /// Only a BARE Esc cancels — the same rule as the key tap (`EscSwallowPolicy`). The monitors
+    /// used to take any Esc: during dictation the tap let ⇧Esc through to the app as its command,
+    /// and the monitor then cancelled the dictation anyway — behind the tap's back, so the next
+    /// bare Esc (the one that closes the "Cancelled" badge) was no longer ours and threw the app
+    /// out of full screen.
+    private static func isBareEsc(_ event: NSEvent) -> Bool {
+        event.keyCode == 53
+            && event.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty
+    }
+
     private static func startEscMonitor() {
         guard escMonitor == nil else { return }
         escMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { event in
-            guard event.keyCode == 53 else { return }   // Esc
+            guard isBareEsc(event) else { return }
             MainActor.assumeIsolated { handleEsc() }
         }
         localEscMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
-            guard event.keyCode == 53 else { return event }
+            guard isBareEsc(event) else { return event }
             MainActor.assumeIsolated { handleEsc() }
             // Pass the event ON: Esc is never swallowed. Otherwise it would stop closing
             // sheets and popovers in our own window, and the app would break a standard key
@@ -122,12 +139,21 @@ enum OperationGate {
     /// The lock is the second level: voice recording and the palette hold it themselves and set
     /// `onCancel`, so the token's handler is their branch. The badge is last: it closes on a
     /// timer and needs no separate interception.
+    /// A dictation holds the lock and can still be cancelled — a bare Esc then belongs to Keyly.
+    static var dictationCancellable: Bool { current?.kind == .voice && !isCancelled }
+
+    /// Esc that the key tap swallowed during dictation (see the comment on the monitors above).
+    static func cancelFromKeyTap() { handleEsc() }
+
+    /// The second Esc people press to clear the "Cancelled" badge; the tap swallowed it too.
+    static func dismissCancelBadge() { badgePresenter?.hideBadge(onlyIf: BadgeText.cancelled.kind) }
+
     @MainActor
     private static func handleEsc() {
         guard let token = current, !isCancelled else { return }
         isCancelled = true
         Log.warn(.app, "OperationGate: Esc — операция «\(token.kind.rawValue)» отменяется")
-        badgePresenter?.showBadge(BadgeText.cancelled, kind: .info)
+        badgePresenter?.showBadge(token.cancelBadge ?? BadgeText.cancelled)
         // Call the handler AFTER setting the flag: it may release the lock synchronously,
         // and whoever observes that must already see `isCancelled`.
         token.onCancel?()

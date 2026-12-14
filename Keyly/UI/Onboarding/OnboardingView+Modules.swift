@@ -2,8 +2,18 @@ import SwiftUI
 import AppKit
 
 extension OnboardingView {
+    /// A function's screen. Layout and typos share one ("Layout & typos"):
+    /// both `NavItem`s lead there, each to its own card — the many places that open "Typo
+    /// correction" did not have to change.
     @ViewBuilder
     func moduleDetail(_ module: ModuleKind) -> some View {
+        switch module {
+        case .layoutSwitch, .errorFix: layoutTyposScreen(focus: module)
+        case .voiceToText, .appLauncher: singleModuleScreen(module)
+        }
+    }
+
+    private func singleModuleScreen(_ module: ModuleKind) -> some View {
         // A disabled module DIMS entirely and becomes non-clickable, except for the
         // master toggle in the header — otherwise it could never be turned back on. Settings
         // of a disabled module used to stay active and clickable although the hotkey was
@@ -13,29 +23,15 @@ extension OnboardingView {
             ScrollViewReader { proxy in
             VStack(alignment: .leading, spacing: Theme.Space.xl) {
                 moduleHeader(module)
+                    .id(Self.moduleTopAnchor)
                 Group {
-                switch module {
-                case .layoutSwitch:
-                    moduleCardLayout(hotkeySection: hotKeySection, tips: tips(for: .layoutSwitch)) {
-                        ModuleTryOutSection(kind: .layout, isReady: true)
-                        Divider().overlay(Theme.Colors.border)
-                        Divider().overlay(Theme.Colors.border)
-                        layoutPairSection
+                    if module == .voiceToText {
+                        // The try-out lives INSIDE `voiceHotKeySection` — right after the text processing
+                        // block. Via `extra` it would land at the very bottom of the card, below the fold.
+                        moduleCardLayout(module, hotkeySection: voiceHotKeySection)
+                    } else {
+                        moduleCardLayout(module, hotkeySection: appLaunchersSection)
                     }
-                case .errorFix:
-                    moduleCardLayout(hotkeySection: errorFixHotKeySection, tips: tips(for: .errorFix)) {
-                        Divider().overlay(Theme.Colors.border)
-                        ModuleTryOutSection(kind: .errorFix,
-                                            isReady: moduleHasKey(.errorFix),
-                                            notReadyReason: "module.tryOut.needsKey".loc)
-                    }
-                case .voiceToText:
-                    // The try-out lives INSIDE `voiceHotKeySection` — right after the text processing
-                    // block. Via `extra` it would land at the very bottom of the card, below the fold.
-                    moduleCardLayout(hotkeySection: voiceHotKeySection, tips: tips(for: .voiceToText))
-                case .appLauncher:
-                    moduleCardLayout(hotkeySection: appLaunchersSection, tips: tips(for: .appLauncher))
-                }
                 }
                 .opacity(enabled ? 1 : 0.4)
                 .disabled(!enabled)
@@ -56,28 +52,171 @@ extension OnboardingView {
                 .id(Self.moduleBottomAnchor)
             }
             .onAppear {
-                guard ProcessInfo.processInfo.environment["KEYLY_QA_SCROLL"] == "bottom" else { return }
+                let scroll = ProcessInfo.processInfo.environment["KEYLY_QA_SCROLL"]
+                // A screen's own capture targets (the voice key rows) come from that screen's file.
+                let target = scroll.flatMap { Self.voiceQAScrollTarget($0) }
+                    ?? (scroll == "bottom" ? (id: Self.moduleBottomAnchor, anchor: UnitPoint.bottom) : nil)
                 // Delayed: `onAppear` arrives BEFORE the ScrollView knows its content height,
                 // and the scroll silently does nothing.
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
-                    proxy.scrollTo(Self.moduleBottomAnchor, anchor: .bottom)
+                    if let target {
+                        proxy.scrollTo(target.id, anchor: target.anchor)
+                    } else if module == .voiceToText {
+                        // Opened by a toast or a key link: the place it asked for, not the top.
+                        takeVoiceScroll(proxy)
+                    }
                 }
             }
+            // Already open: the selection didn't change. Next turn — the screen may have just been
+            // swapped in from the app launcher, which shares this scroll view.
+            .onChange(of: voiceScrollSerial) { _, _ in
+                guard module == .voiceToText || selection == .module(.voiceToText) else { return }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { takeVoiceScroll(proxy) }
+            }
+            }
+        }
+        // The edge fade belongs to the scroll view (see `ContentEdgeFade`).
+        .contentEdgeFade()
+    }
+
+    private func takeVoiceScroll(_ proxy: ScrollViewProxy) {
+        guard let anchor = voiceScrollTarget else { return }
+        voiceScrollTarget = nil
+        withAnimation(KeylyMotion.emphasis) { proxy.scrollTo(anchor, anchor: .top) }
+    }
+
+    /// Top of a one-function screen (its header): a model toast scrolls "Voice" back up here.
+    static let moduleTopAnchor = "module.top"
+
+    /// Bottom anchor of the module card — snapshot capture uses it to reach the end of the screen.
+    static let moduleBottomAnchor = "module.bottom"
+
+    /// Top of the "Layout & typos" screen: layout's card sits right under the header, so "show
+    /// layout" means the screen from the top, header included.
+    private static let layoutTyposTopAnchor = "layoutTypos.top"
+
+    /// "Layout & typos": one header without a switch, then a card per function, each with its own
+    /// switch, shortcut, try-out and "How it works".
+    ///
+    /// `focus` is the card the screen was opened for: it scrolls there on opening, when the other
+    /// card's `NavItem` is chosen with the screen already open, and on a repeated request from a
+    /// toast (`layoutTyposScrollRequest`) — the selection does not change then, nothing else would.
+    private func layoutTyposScreen(focus: ModuleKind) -> some View {
+        ScrollView {
+            ScrollViewReader { proxy in
+            VStack(alignment: .leading, spacing: Theme.Space.xl) {
+                KeylyScreenHeader(icon: ModuleKind.layoutSwitch.icon,
+                                  title: "sidebar.layoutTypos".loc,
+                                  subtitle: "layoutTypos.subtitle".loc)
+                    .keylyCard()
+                    .id(Self.layoutTyposTopAnchor)
+
+                featureCard(.layoutSwitch, hotkeySection: hotKeySection) {
+                    ModuleTryOutSection(kind: .layout, isReady: true)
+                    Divider().overlay(Theme.Colors.border)
+                    LayoutPairSection()
+                }
+                .id(ModuleKind.layoutSwitch)
+
+                featureCard(.errorFix, hotkeySection: errorFixHotKeySection) {
+                    Divider().overlay(Theme.Colors.border)
+                    ModuleTryOutSection(kind: .errorFix,
+                                        isReady: moduleHasKey(.errorFix),
+                                        notReadyReason: "module.tryOut.needsKey".loc)
+                }
+                .id(ModuleKind.errorFix)
+            }
+            .onAppear {
+                let scroll = ProcessInfo.processInfo.environment["KEYLY_QA_SCROLL"]
+                // Delayed: `onAppear` arrives BEFORE the ScrollView knows its content height,
+                // and the scroll silently does nothing.
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+                    if scroll == "bottom" {
+                        // Capture's "end of the screen": the typo card is the last one.
+                        proxy.scrollTo(ModuleKind.errorFix, anchor: .bottom)
+                    } else if focus != .layoutSwitch {
+                        scrollLayoutTypos(proxy, to: focus)
+                    }
+                }
+            }
+            .onChange(of: focus) { _, card in scrollLayoutTypos(proxy, to: card) }
+            .onChange(of: layoutTyposScrollRequest) { _, _ in scrollLayoutTypos(proxy, to: focus) }
+            }
+        }
+        .contentEdgeFade()
+    }
+
+    private func scrollLayoutTypos(_ proxy: ScrollViewProxy, to card: ModuleKind) {
+        withAnimation(KeylyMotion.emphasis) {
+            if card == .layoutSwitch {
+                proxy.scrollTo(Self.layoutTyposTopAnchor, anchor: .top)
+            } else {
+                proxy.scrollTo(card, anchor: .top)
             }
         }
     }
 
-    /// Bottom anchor of the module card — snapshot capture uses it to reach the end of the screen.
-    static let moduleBottomAnchor = "module.bottom"
+    /// A function's card on a shared screen: the switch in the card's own title line, so each
+    /// function turns off alone (`module.layout.enabled` / `module.errorFix.enabled`).
+    ///
+    /// Off, the card's settings dim and stop taking clicks, and a line says why; the title
+    /// line stays live — otherwise the function could never be turned back on.
+    private func featureCard(_ module: ModuleKind, hotkeySection: some View,
+                             @ViewBuilder extra: () -> some View) -> some View {
+        let enabled = isModuleEnabled(module)
+        return VStack(alignment: .leading, spacing: Theme.Space.l) {
+            HStack(alignment: .top, spacing: Theme.Space.m) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(module.title)
+                        .font(Theme.Typography.title(15))
+                        .foregroundStyle(Theme.Colors.fg)
+                    Text(module.subtitle)
+                        .font(Theme.Typography.body)
+                        .foregroundStyle(Theme.Colors.fgMuted)
+                        .fixedSize(horizontal: false, vertical: true)
+                    // Said plainly: it switches only on the shortcut and never on its own — the same
+                    // promise as the README.
+                    if module == .layoutSwitch {
+                        Text("layout.onlyOnShortcut".loc)
+                            .font(Theme.Typography.caption)
+                            .foregroundStyle(Theme.Colors.fgMuted)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(.top, 3)
+                    }
+                    if !enabled {
+                        // A reason caption is mandatory: a silent disabled state is not allowed.
+                        Text("module.disabled.hint".loc)
+                            .font(Theme.Typography.caption)
+                            .foregroundStyle(Theme.Colors.fgMuted)
+                            .padding(.top, 3)
+                    }
+                }
+                Spacer(minLength: Theme.Space.m)
+                moduleSwitch(module)
+            }
+
+            VStack(alignment: .leading, spacing: Theme.Space.l) {
+                hotkeySection
+                extra()
+                Divider().overlay(Theme.Colors.border)
+                // Memory by the function's own key: what was folded on its old screen stays folded.
+                KeylyHowItWorks(screen: NavItem.module(module).axKey, tips: tips(for: module))
+            }
+            .opacity(enabled ? 1 : 0.4)
+            .disabled(!enabled)
+        }
+        .keylyCard()
+    }
 
     @ViewBuilder
     func customModuleDetail(id: UUID) -> some View {
         if let binding = bindingForModule(id: id) {
             ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    customModuleCard(module: binding)
-                }
+                customModuleCard(module: binding)
             }
+            .contentEdgeFade()
+            // A screen per command: the start choice, the name focus and the editors begin anew.
+            .id(id)
         } else {
             Text("module.notFound".loc)
                 .foregroundStyle(.secondary)
@@ -91,27 +230,37 @@ extension OnboardingView {
     /// always diverges — the only question is who notices first.
     func moduleHeader(_ module: ModuleKind) -> some View {
         KeylyScreenHeader(icon: module.icon, title: module.title, subtitle: module.subtitle) {
-            VStack(alignment: .trailing, spacing: 5) {
-                Toggle("", isOn: moduleEnabledBinding(module))
-                    .toggleStyle(KeylyToggleStyle())
-                    .labelsHidden()
-                    // Test identifier comes from the module TYPE, not from its label.
-                    .accessibilityIdentifier("keyly.module.\(module.axKey).enabled")
-                    .accessibilityLabel(module.title)
-                // Pill ONLY when there is a problem (hotkey/key needed). On/off is already shown by the
-                // switch; duplicating "active/off" with a pill is noise and tautology.
-                if let warning = moduleWarningText(module) {
-                    Text(warning)
-                        .font(Theme.Typography.mono(9, .semibold))
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2)
-                        .background(Capsule().fill(Theme.Colors.warning.opacity(0.15)))
-                        .foregroundStyle(Theme.Colors.warning)
-                        .fixedSize()
-                }
-            }
+            moduleSwitch(module)
         }
         .keylyCard()
+    }
+
+    /// The function's switch and, under it, the warning pill — in a screen header or a card title.
+    private func moduleSwitch(_ module: ModuleKind) -> some View {
+        VStack(alignment: .trailing, spacing: 5) {
+            Toggle("", isOn: moduleEnabledBinding(module))
+                .toggleStyle(KeylyToggleStyle())
+                .labelsHidden()
+                // A bare switch says nothing until pressed — and pressing it unregisters the
+                // module's shortcut. Same wording as the custom-module header switch.
+                .help(isModuleEnabled(module)
+                      ? "modules.custom.toggleOn".loc
+                      : "modules.custom.toggleOff".loc)
+                // Test identifier comes from the module TYPE, not from its label.
+                .accessibilityIdentifier("keyly.module.\(module.axKey).enabled")
+                .accessibilityLabel(module.title)
+            // Pill ONLY when there is a problem (hotkey/key needed). On/off is already shown by the
+            // switch; duplicating "active/off" with a pill is noise and tautology.
+            if let warning = moduleWarningText(module) {
+                Text(warning)
+                    .font(Theme.Typography.mono(9, .semibold))
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(Capsule().fill(Theme.Colors.warning.opacity(0.15)))
+                    .foregroundStyle(Theme.Colors.warning)
+                    .fixedSize()
+            }
+        }
     }
 
     /// Whether the module needs a key RIGHT NOW — based on the selected mode, not the module type.
@@ -126,9 +275,7 @@ extension OnboardingView {
         case .errorFix:
             return true
         case .voiceToText:
-            let mode = VoiceRecognitionMode(
-                rawValue: UserDefaults.standard.string(forKey: SettingsKeys.voiceRecognitionMode) ?? ""
-            ) ?? .default
+            let mode = VoiceRecognitionMode.resolved(stored: UserDefaults.standard.string(forKey: SettingsKeys.voiceRecognitionMode))
             return mode.needsAPIKey
         default:
             return false
@@ -142,7 +289,8 @@ extension OnboardingView {
 
     /// Warning pill in the header — only when the module is ON but won't work
     /// (no hotkey / no key for an AI module). No pill for on/off — the switch says that.
-    private func moduleWarningText(_ module: ModuleKind) -> String? {
+    /// The Overview's feature rows read the same reason, so the two never word it differently.
+    func moduleWarningText(_ module: ModuleKind) -> String? {
         guard isModuleEnabled(module) else { return nil }
         if !moduleHasHotkey(module) { return "module.needs.hotkey".loc }
         // On-device mode without a downloaded model is the same "on but won't work"
@@ -150,155 +298,36 @@ extension OnboardingView {
         // honestly said "Voice can't start", the user clicked "Open" — and landed on a
         // screen with a silent header and a toggle that looked on.
         if module == .voiceToText, voiceNeedsLocalModel { return "module.needs.model".loc }
-        if moduleNeedsKey(module) && !moduleHasKey(module) { return "module.needs.key".loc }
+        if moduleNeedsKey(module) && !moduleHasKey(module) {
+            // Only Claude keys: there IS a key, it just can't recognise speech.
+            if module == .voiceToText, apiKeyStore.hasOnlyNonTranscribingKeys {
+                return "module.needs.transcribingKey".loc
+            }
+            return "module.needs.key".loc
+        }
+        // Voice itself works, but the chosen "Tidy up" level has no processing key — every
+        // dictation would end with a "key needed" toast. Said here, before the first dictation.
+        if module == .voiceToText, TextPolisher.level.requiresLLM, !processingHasKey {
+            return "module.needs.polishKey".loc
+        }
         return nil
     }
 
-    /// On-device mode is selected but the model is missing. Voice needs no key in this mode, so
-    /// the key check below does not cover it — a separate branch is required.
-    var voiceNeedsLocalModel: Bool {
-        let mode = VoiceRecognitionMode(
-            rawValue: UserDefaults.standard.string(forKey: SettingsKeys.voiceRecognitionMode) ?? "")
-        return mode == .onDevice && !LocalTranscriber.shared.isUsable
-    }
-
-    /// The try-out needs exactly what real dictation needs: the model in on-device mode, a key
-    /// in cloud modes. A button on a non-ready module would deceive twice: it would make a
-    /// doomed attempt and blame the failure on the microphone.
-    var voiceTryOutReady: Bool {
-        voiceNeedsLocalModel ? false : (voiceUsesCloud ? moduleHasKey(.voiceToText) : true)
-    }
-
-    /// The reason depends on the model STATE, not one text for all cases. A single "download
-    /// the model — button above" was shown during download too (there is no button then, only
-    /// a progress bar) and after a failure (the button is called "Retry") — so the try-out
-    /// advised pressing something that wasn't there. One level up the same class is already
-    /// handled by branching on state (`localDisabledReason`); here it was forgotten.
-    var voiceTryOutReason: String {
-        guard voiceUsesCloud == false else { return "module.tryOut.needsKey".loc }
-        if LocalTranscriber.isDownloadedOnDisk { return "" }
-        switch LocalTranscriber.shared.state {
-        case .ready:       return ""
-        case .notLoaded:   return "module.tryOut.voice.needsModel".loc
-        case .downloading: return "voice.mode.onDevice.downloading".loc
-        case .failed:      return "voice.mode.onDevice.failed".loc
-        }
-    }
-
-    var voiceUsesCloud: Bool {
-        VoiceRecognitionMode(
-            rawValue: UserDefaults.standard.string(forKey: SettingsKeys.voiceRecognitionMode) ?? "") != .onDevice
-    }
-
-    /// Shared module card skeleton. Blocks specific to ONE module do not go here: all four
-    /// modules use this function, and a layout pair added here once surfaced on the voice,
-    /// typo and app launcher screens where it does not belong.
-    func moduleCardLayout(hotkeySection: some View, tips: [String],
+    /// Card skeleton of a screen with one function (voice, app launcher; the two cards of "Layout &
+    /// typos" are `featureCard`). Blocks specific to ONE module do not go here: a layout pair added
+    /// here once surfaced on the voice, typo and app launcher screens where it does not belong.
+    ///
+    /// "How it works" is the shared block (`KeylyHowItWorks`): the product's one expandable header,
+    /// open on the first visit to this module's screen and folded after.
+    func moduleCardLayout(_ module: ModuleKind, hotkeySection: some View,
                           @ViewBuilder extra: () -> some View = { EmptyView() }) -> some View {
         VStack(alignment: .leading, spacing: Theme.Space.l) {
             hotkeySection
             extra()
             Divider().overlay(Theme.Colors.border)
-            tipsSection(tips: tips)
+            KeylyHowItWorks(screen: NavItem.module(module).axKey, tips: tips(for: module))
         }
         .keylyCard()
-    }
-
-    /// RU↔EN layout pair. The pair is stored EXPLICITLY because the old "next in cycle"
-    /// switching with three or more installed layouts sent the system to a foreign source:
-    /// the text was converted, but the layout ended up wrong.
-    @ViewBuilder
-    var layoutPairSection: some View {
-        let layouts = KeyboardLayoutService.availableLayouts()
-        VStack(alignment: .leading, spacing: Theme.Space.m) {
-            SectionLabel(text: "layout.pair".loc)
-            if layouts.count < 2 {
-                // One layout — nothing to switch, and a picker would only confuse.
-                Text("layout.pair.needTwo".loc)
-                    .font(Theme.Typography.body)
-                    .foregroundStyle(Theme.Colors.fgMuted)
-            } else {
-                layoutPairRow(title: "layout.pair.latin".loc, layouts: layouts, isLatinSide: true)
-                layoutPairRow(title: "layout.pair.cyrillic".loc, layouts: layouts, isLatinSide: false)
-            }
-        }
-    }
-
-    private func layoutPairRow(title: String, layouts: [(id: String, name: String)], isLatinSide: Bool) -> some View {
-        HStack {
-            Text(title)
-                .font(Theme.Typography.body)
-                .foregroundStyle(Theme.Colors.fg)
-            Spacer(minLength: Theme.Space.m)
-            Picker("", selection: Binding(
-                get: {
-                    let pair = KeyboardLayoutService.pair
-                    return (isLatinSide ? pair?.enSourceID : pair?.ruSourceID) ?? ""
-                },
-                set: { newID in
-                    guard let current = KeyboardLayoutService.pair else { return }
-                    // Picked the same layout as the other side → SWAP THE SIDES instead of silently
-                    // ignoring: the user clearly wants this layout here, and a pair of two identical
-                    // sides is impossible (there would be nothing to switch to).
-                    let updated: KeyboardLayoutPair? = isLatinSide
-                        ? (newID == current.ruSourceID
-                            ? KeyboardLayoutPair(enSourceID: newID, ruSourceID: current.enSourceID)
-                            : KeyboardLayoutPair(enSourceID: newID, ruSourceID: current.ruSourceID))
-                        : (newID == current.enSourceID
-                            ? KeyboardLayoutPair(enSourceID: current.ruSourceID, ruSourceID: newID)
-                            : KeyboardLayoutPair(enSourceID: current.enSourceID, ruSourceID: newID))
-                    if let updated { KeyboardLayoutService.pair = updated }
-                }
-            )) {
-                ForEach(layouts, id: \.id) { layout in
-                    Text(layout.name).tag(layout.id)
-                }
-            }
-            .labelsHidden()
-            .fixedSize()   // see the language picker: fixed width breaks the right vertical alignment
-        }
-    }
-
-    /// "How it works" — collapsed by default (doesn't bother experienced users; readiness status
-    /// is on Overview). Numbering is calm monochrome, no accent fill (the accent stays rare).
-    func tipsSection(tips: [String]) -> some View {
-        VStack(alignment: .leading, spacing: Theme.Space.m) {
-            // The WHOLE header row is clickable (not just the arrow).
-            Button {
-                withAnimation(.easeInOut(duration: 0.2)) { tipsExpanded.toggle() }
-            } label: {
-                HStack(spacing: Theme.Space.s) {
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(Theme.Colors.fgMuted)
-                        .rotationEffect(.degrees(tipsExpanded ? 90 : 0))
-                    SectionLabel(text: "module.howItWorks".loc)
-                    Spacer()
-                }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-
-            if tipsExpanded {
-                VStack(alignment: .leading, spacing: Theme.Space.m) {
-                    ForEach(Array(tips.enumerated()), id: \.offset) { idx, tip in
-                        HStack(alignment: .top, spacing: Theme.Space.m) {
-                            Text("\(idx + 1)")
-                                .font(Theme.Typography.mono(11, .semibold))
-                                .foregroundStyle(Theme.Colors.fgDim)
-                                .frame(width: 20, height: 20)
-                                .background(Theme.Colors.surfaceHover, in: Circle())
-                            Text(tip)
-                                .font(Theme.Typography.body)
-                                .foregroundStyle(Theme.Colors.fgMuted)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .transition(.opacity.combined(with: .move(edge: .top)))
-            }
-        }
     }
 
     /// Whether the module has a hotkey set (for appLauncher — at least one).
@@ -348,41 +377,70 @@ extension OnboardingView {
     /// tests: two different states used to merge into one dot with one caption.
     func moduleAttention(_ module: ModuleKind) -> ModuleAttention {
         ModuleAttention.resolve(isEnabled: isModuleEnabled(module),
-                                hasHotKey: moduleHasHotkey(module),
-                                needsKey: moduleNeedsKey(module),
-                                hasKey: moduleHasKey(module))
-    }
-
-    func permissionCard(icon: String, title: String, message: String, tint: Color, action: @escaping () -> Void) -> some View {
-        VStack(spacing: Theme.Space.l) {
-            Image(systemName: icon)
-                .font(.system(size: 30, weight: .semibold))
-                .foregroundStyle(tint)
-            Text(title)
-                .font(Theme.Typography.title(17))
-                .foregroundStyle(Theme.Colors.fg)
-            Text(message)
-                .font(Theme.Typography.body)
-                .foregroundStyle(Theme.Colors.fgMuted)
-                .multilineTextAlignment(.center)
-                .lineSpacing(3)
-                .frame(maxWidth: 380)
-            Button("common.allow".loc, action: action)
-                .buttonStyle(KeylyPrimaryButtonStyle())
-        }
-        .padding(Theme.Space.xl)
-        .frame(maxWidth: 460)
-        .background(Theme.Colors.surface,
-                    in: RoundedRectangle(cornerRadius: Theme.Radius.xl, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: Theme.Radius.xl, style: .continuous)
-                .stroke(Theme.Colors.border, lineWidth: 1)
-        )
+                                hasBlocker: moduleWarningText(module) != nil)
     }
 
     func reportSizeIfNeeded(_ size: CGSize) {
         guard size != lastReportedSize else { return }
         lastReportedSize = size
         onSizeChange?(size)
+    }
+}
+
+/// RU↔EN layout pair. The pair is stored EXPLICITLY because the old "next in cycle"
+/// switching with three or more installed layouts sent the system to a foreign source:
+/// the text was converted, but the layout ended up wrong.
+private struct LayoutPairSection: View {
+    /// Read only to redraw on a change. The pair lives in `KeyboardLayoutService`, outside SwiftUI,
+    /// and the shared picker draws its value from the binding: without this a choice would not show
+    /// until the next redraw, nor would the swap when one side takes the other side's layout.
+    @AppStorage(KeyboardLayoutService.pairKey) private var storedPair: Data?
+
+    var body: some View {
+        let _ = storedPair
+        let layouts = KeyboardLayoutService.availableLayouts()
+        VStack(alignment: .leading, spacing: Theme.Space.m) {
+            SectionLabel(text: "layout.pair".loc)
+            if layouts.count < 2 {
+                // One layout — nothing to switch, and a picker would only confuse.
+                Text("layout.pair.needTwo".loc)
+                    .font(Theme.Typography.body)
+                    .foregroundStyle(Theme.Colors.fgMuted)
+            } else {
+                row(title: "layout.pair.latin".loc, layouts: layouts, isLatinSide: true)
+                row(title: "layout.pair.cyrillic".loc, layouts: layouts, isLatinSide: false)
+            }
+        }
+    }
+
+    /// The shared dropdown (`KeylyMenuPicker`), not the system `Picker`: that one is a light control
+    /// with up-down arrows in a dark window, and it was one of four dropdown looks.
+    private func row(title: String, layouts: [(id: String, name: String)], isLatinSide: Bool) -> some View {
+        HStack {
+            Text(title)
+                .font(Theme.Typography.body)
+                .foregroundStyle(Theme.Colors.fg)
+            Spacer(minLength: Theme.Space.m)
+            KeylyMenuPicker(field: title, selection: Binding(
+                get: {
+                    let pair = KeyboardLayoutService.pair
+                    return (isLatinSide ? pair?.enSourceID : pair?.ruSourceID) ?? ""
+                },
+                set: { newID in
+                    guard let current = KeyboardLayoutService.pair else { return }
+                    // Picked the same layout as the other side → SWAP THE SIDES instead of silently
+                    // ignoring: the user clearly wants this layout here, and a pair of two identical
+                    // sides is impossible (there would be nothing to switch to).
+                    let updated: KeyboardLayoutPair? = isLatinSide
+                        ? (newID == current.ruSourceID
+                            ? KeyboardLayoutPair(enSourceID: newID, ruSourceID: current.enSourceID)
+                            : KeyboardLayoutPair(enSourceID: newID, ruSourceID: current.ruSourceID))
+                        : (newID == current.enSourceID
+                            ? KeyboardLayoutPair(enSourceID: current.ruSourceID, ruSourceID: newID)
+                            : KeyboardLayoutPair(enSourceID: current.enSourceID, ruSourceID: newID))
+                    if let updated { KeyboardLayoutService.pair = updated }
+                }
+            ), options: layouts.map { (value: $0.id, title: $0.name) })
+        }
     }
 }

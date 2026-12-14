@@ -13,8 +13,23 @@ struct KeylyOption<Value: Hashable>: Identifiable {
     /// option and conclude the feature does not exist. We hide only what does not exist as a
     /// concept in this configuration.
     var disabledReason: String? = nil
+    /// A warning that does NOT block the choice: the option can be picked, but something about
+    /// it needs attention (the local model is not downloaded yet). Shown like `disabledReason`.
+    var note: String? = nil
+    /// The note is news, not a problem (the method came back by itself): shown in the quiet colour.
+    var noteIsQuiet = false
+    /// The way out of `disabledReason`, as a link right under it. A reason that names a fix done
+    /// elsewhere ("added in the … block") sent the person to a block that was itself switched off
+    /// in that state — a closed circle. The fix now sits where it is read.
+    var reasonAction: KeylyOptionAction? = nil
 
     var id: Value { value }
+}
+
+/// A one-click way out of an option's unavailability (`KeylyOption.reasonAction`).
+struct KeylyOptionAction {
+    let title: String
+    let perform: () -> Void
 }
 
 /// Vertical list of mutually exclusive options, used where a segmented control does not fit:
@@ -53,7 +68,10 @@ struct KeylyOptionGroup<Value: Hashable>: View {
     var body: some View {
         VStack(spacing: Theme.Space.xs) {
             ForEach(options) { option in
-                VStack(spacing: 0) {
+                // A gap between the row and its inset, the same as between rows. Glued together, two
+                // 6pt corners with borders of different colors met and the background bit notches
+                // out of the corners (voice-mode-5…9 frames).
+                VStack(spacing: Theme.Space.xs) {
                     row(option)
                     if let detail = detail(option.value) {
                         // The inset aligns to its option's TEXT, not to the group edge.
@@ -105,10 +123,36 @@ struct KeylyOptionGroup<Value: Hashable>: View {
         // exactly when it was the only thing that could make the option available: the dead end
         // that the comment on `detail` in this file forbids. It showed up as
         // a dimmed button in a screenshot.
-        return HStack(spacing: Theme.Space.s) {
-            optionButton(option, isOn: isOn, disabled: disabled, dimmed: dimmed)
+        // The action is pinned to the TOP of the row, level with the title, not centred on the
+        // row's height. Centred, it moved with the length of the text under the title: one more
+        // line of reason (another language, another state) and "Download" jumped by half a line
+        // under the pointer. At the top its place depends on nothing below it; in a two-line
+        // row (title + one line) the same top inset still leaves it centred.
+        //
+        // The same inset from the top and from the right (12pt): at 8 and 12 the button sat
+        // lopsided in the selected row's corner.
+        return HStack(alignment: .top, spacing: Theme.Space.s) {
+            VStack(alignment: .leading, spacing: 0) {
+                optionButton(option, isOn: isOn, disabled: disabled, dimmed: dimmed)
+                // The link is OUTSIDE the row button for the same reason the trailing action is:
+                // inside it, it would inherit the dimmed row's `.disabled` exactly when it is the
+                // only thing that makes the row available. Same look as "Show in Finder" in the
+                // model row — a caption link, not a new kind of button.
+                if disabled, let action = option.reasonAction {
+                    // `.plain`, not `.borderless`: same look on screen, and the QA catalog's
+                    // ImageRenderer draws it instead of a yellow placeholder.
+                    Button(action.title, action: action.perform)
+                        .buttonStyle(.keylyPlain)
+                        .font(Theme.Typography.caption)
+                        .foregroundStyle(Theme.Colors.accent)
+                        .padding(.leading, Self.detailInset)
+                        .padding(.bottom, Theme.Space.s)
+                }
+            }
             if let action = trailing(option.value) {
-                action.padding(.trailing, Theme.Space.m)
+                action
+                    .padding(.top, Theme.Space.m)
+                    .padding(.trailing, Theme.Space.m)
             }
         }
         .background(
@@ -144,10 +188,15 @@ struct KeylyOptionGroup<Value: Hashable>: View {
                         .foregroundStyle(Theme.Colors.fgMuted)
                         .fixedSize(horizontal: false, vertical: true)
                         .multilineTextAlignment(.leading)
-                    if let reason = option.disabledReason {
+                    if let reason = option.disabledReason ?? option.note {
+                        // Yellow only on the SELECTED row — that is the one that needs something
+                        // now. On a row nobody chose it is information, and yellow there drew the
+                        // eye away from what is actually on (voice: a cloud method working, and a
+                        // yellow line under the unselected local model).
+                        let quiet = !isOn || (option.disabledReason == nil && option.noteIsQuiet)
                         Text(reason)
                             .font(Theme.Typography.caption)
-                            .foregroundStyle(Theme.Colors.warning)
+                            .foregroundStyle(quiet ? Theme.Colors.fgMuted : Theme.Colors.warning)
                             .fixedSize(horizontal: false, vertical: true)
                             .multilineTextAlignment(.leading)
                     }
@@ -155,12 +204,18 @@ struct KeylyOptionGroup<Value: Hashable>: View {
                 Spacer(minLength: 0)
             }
             .padding(.leading, Theme.Space.m)
-            .padding(.vertical, Theme.Space.s)
+            .padding(.top, Theme.Space.s)
+            // With a link under the reason the row's bottom inset moves below the link: the link
+            // stays 2pt under its reason, as the reason is under the subtitle.
+            .padding(.bottom, disabled && option.reasonAction != nil ? 2 : Theme.Space.s)
             .frame(maxWidth: .infinity, alignment: .leading)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
-        .disabled(disabled)
+        .buttonStyle(.keylyPlain)
+        // Not `.disabled(disabled)`: on macOS it greys the WHOLE label, so the selected option
+        // looked switched off again ("cloud selected, no key" — the state the voice screen keeps
+        // when there is nowhere to switch). The action's guard already blocks picking it.
+        .disabled(dimmed)
     }
 
     /// We draw the selection circle ourselves: the system `Picker(.radioGroup)` brings its own font,

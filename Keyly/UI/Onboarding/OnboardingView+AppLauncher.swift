@@ -5,32 +5,13 @@ import AppKit
 extension OnboardingView {
     var appLaunchersSection: some View {
         VStack(alignment: .leading, spacing: Theme.Space.m) {
-            HStack {
-                SectionLabel(text: "launcher.section".loc)
-                Spacer()
-                Button {
-                    pickApplication { url in
-                        let newShortcut = AppLaunchShortcut(
-                            appPath: url.path,
-                            appName: url.deletingPathExtension().lastPathComponent,
-                            keyCombo: nil,
-                            bookmark: AppLaunchShortcut.makeBookmark(for: url)
-                        )
-                        appLaunchShortcuts.append(newShortcut)
-                        persistAppLaunchShortcuts()
-                    }
-                } label: {
-                    Label("launcher.add".loc, systemImage: "plus")
-                        .font(Theme.Typography.caption)
-                }
-                .buttonStyle(.borderless)
-                .tint(Theme.Colors.fgMuted)  // lime stays rare — a routine "add" is not a CTA
-            }
+            SectionLabel(text: "launcher.section".loc)
 
-            // Third way to add — paste a link. The file picker cannot pick a link at all, yet
-            // a launcher target can be a link: "open a playlist" is the same one-key scenario
-            // as "open an app".
-            linkField
+            // Adding is the screen's main action — the primary button, not a grey caption.
+            LauncherAddBarView(linkDraft: $launcherLinkDraft,
+                               canAddLink: LaunchTarget.resolve(launcherLinkDraft) != nil,
+                               onAddApp: addPickedApplication,
+                               onAddLink: addLinkTarget)
 
             if appLaunchShortcuts.isEmpty {
                 Text("launcher.empty".loc)
@@ -70,44 +51,21 @@ extension OnboardingView {
         }
     }
 
-    /// "Paste a link" field. The value is validated BEFORE adding: a string that cannot be
-    /// opened would land in the list as a working-looking target and do nothing when the
-    /// hotkey is pressed.
-    private var linkField: some View {
-        HStack(spacing: Theme.Space.s) {
-            Image(systemName: "link")
-                .font(.system(size: 11))
-                .foregroundStyle(Theme.Colors.fgDim)
-            // A field with its own border and a short example placeholder: inside the shared
-            // hint line it was indistinguishable from static text, and the third way to add
-            // simply went unnoticed.
-            TextField("launcher.link.placeholder".loc, text: $launcherLinkDraft)
-                .textFieldStyle(.plain)
-                .font(Theme.Typography.body)
-                .padding(.horizontal, Theme.Space.s)
-                .frame(height: Theme.Size.control - 10)
-                .background(
-                    RoundedRectangle(cornerRadius: Theme.Radius.sm, style: .continuous)
-                        .fill(Theme.Colors.bg)
-                        .overlay(RoundedRectangle(cornerRadius: Theme.Radius.sm, style: .continuous)
-                            .stroke(Theme.Colors.border, lineWidth: 1))
-                )
-                .onSubmit { addLinkTarget() }
-            Button("launcher.link.add".loc) { addLinkTarget() }
-                .buttonStyle(.borderless)
-                .tint(Theme.Colors.accent)
-                .disabled(LaunchTarget.resolve(launcherLinkDraft) == nil)
+    private func addPickedApplication() {
+        pickApplication { url in
+            let newShortcut = AppLaunchShortcut(
+                appPath: url.path,
+                appName: url.deletingPathExtension().lastPathComponent,
+                keyCombo: nil,
+                bookmark: AppLaunchShortcut.makeBookmark(for: url)
+            )
+            appLaunchShortcuts.append(newShortcut)
+            persistAppLaunchShortcuts()
         }
-        .padding(.horizontal, Theme.Space.m)
-        .frame(height: Theme.Size.control)
-        .background(
-            RoundedRectangle(cornerRadius: Theme.Radius.sm, style: .continuous)
-                .fill(Theme.Colors.surfaceHover)
-                .overlay(RoundedRectangle(cornerRadius: Theme.Radius.sm, style: .continuous)
-                    .stroke(Theme.Colors.border, lineWidth: 1))
-        )
     }
 
+    /// The link is validated BEFORE adding: a string that cannot be opened would land in the
+    /// list as a working-looking target and do nothing when the shortcut is pressed.
     private func addLinkTarget() {
         let raw = launcherLinkDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard LaunchTarget.resolve(raw) != nil else { return }
@@ -150,7 +108,10 @@ extension OnboardingView {
 
     func appLauncherRow(for index: Int) -> some View {
         let shortcut = appLaunchShortcuts[index]
-        let icon = NSWorkspace.shared.icon(forFile: shortcut.appPath)
+        // Through the link to the real bundle: /Applications/Safari.app is a symlink into the
+        // system's cryptex, and taken as is it got the alias arrow on the icon of the most common
+        // app in this list.
+        let icon = NSWorkspace.shared.icon(forFile: (shortcut.appPath as NSString).resolvingSymlinksInPath)
         return HStack(spacing: 10) {
             KeylyDragHandle()
             // SQUARE. An app icon is square by nature, but its height used to come from
@@ -180,6 +141,7 @@ extension OnboardingView {
                     .textFieldStyle(.plain)
                     .font(Theme.Typography.bodyEmphasis)
                     .foregroundStyle(Theme.Colors.fg)
+                    .accessibilityLabel("launcher.name.label".loc)
                 // The path is noise: name + icon identify the app. The full path is in the tooltip.
                 //
                 // EVERY entry has this line, always with real text.
@@ -194,8 +156,13 @@ extension OnboardingView {
                 //
                 // An invisible placeholder is no solution: it gives a two-line structure but
                 // strips the second line of meaning. A real caption gives both.
-                Text(folderCaption(shortcut.appPath))
-                    .font(Theme.Typography.mono(10))
+                //
+                // ONE format for every row: a folder name in the regular caption font. It used to be
+                // a word for /Applications ("Applications") but a raw mono path for everything else
+                // ("/System/Applications/Utilities") — two formats in one column, and a path is
+                // noise to a newcomer. The full path stays in the tooltip.
+                Text(targetCaption(shortcut.appPath))
+                    .font(Theme.Typography.caption)
                     .foregroundStyle(Theme.Colors.fgDim)
                     .lineLimit(1)
                     .truncationMode(.middle)
@@ -212,7 +179,7 @@ extension OnboardingView {
                     appLaunchShortcuts[index].keyCombo = combo
                     persistAppLaunchShortcuts()
                 }
-            ), width: KeylyHotKeyField.Size.inRow,
+            ),
                conflict: hotKeyConflictBanner(HotKeyFieldID.app(shortcut.id)),
                fieldID: HotKeyFieldID.app(shortcut.id),
                // ✕ was not drawn here at all: `onClear` was not passed. This is exactly the
@@ -238,15 +205,13 @@ extension OnboardingView {
                 appLaunchShortcuts.remove(at: index)
                 persistAppLaunchShortcuts()
             } label: {
+                // Named with the app, for the eye and for VoiceOver alike: the trash sits 18pt from
+                // the hotkey's "…", both unlabeled, and in a list "Remove app" on every row does
+                // not say which one.
                 Image(systemName: "trash")
-                    .iconHitArea("launcher.delete.icon".loc)
+                    .iconHitArea("launcher.delete.help".loc(shortcut.appName))
             }
-            .buttonStyle(.borderless)
-            // Hover tooltip. `iconHitArea` only provides `accessibilityLabel` — audible to
-            // VoiceOver, invisible to the eye. The trash sits 18pt from the "clear hotkey" ✕,
-            // both unlabeled: hovering is the only way to tell which is which BEFORE
-            // clicking.
-            .help("launcher.delete.help".loc(shortcut.appName))
+            .buttonStyle(.keylyBorderless)
             .foregroundColor(Theme.Colors.fgDim)  // quiet, not 4 red spots at rest
         }
         // Row height follows the TALLEST content. The icon (42pt) is taller than the hotkey
@@ -264,15 +229,48 @@ extension OnboardingView {
         )
     }
 
-    /// Caption under the name: where the app lives. The full path stays in the row tooltip.
+    /// Caption under the name: where the target lives, as Finder names it. The full path stays
+    /// in the row tooltip.
     ///
-    /// For standard /Applications we write "Applications" instead of hiding the line: the
-    /// path is no news there, but the row STRUCTURE must be the same for all entries —
-    /// otherwise the list either zigzags or misaligns with the trailing items (both happened).
-    private func folderCaption(_ path: String) -> String {
-        let folder = (path as NSString).deletingLastPathComponent
-        if folder == "/Applications" { return "launcher.folder.applications".loc }
-        return (folder as NSString).abbreviatingWithTildeInPath
+    /// Every row has it, even for /Applications where it is no news: the row STRUCTURE must be the
+    /// same for all entries — otherwise the list either zigzags or misaligns with the trailing
+    /// items (both happened).
+    ///
+    /// /System/Applications is "Applications" too: Finder shows the system apps inside the one
+    /// Applications folder, and that is where a person looks for Notes. The common folders are
+    /// named in KEYLY's language, from its own catalog: Finder's names follow the system language,
+    /// so a Russian interface on an English Mac showed a Russian folder name next to "Utilities" in
+    /// one column. Other folders keep Finder's display name — they are mostly the user's
+    /// own. A link has no folder: its address without the scheme (`deletingLastPathComponent`
+    /// used to cut it into "https:/host").
+    private func targetCaption(_ raw: String) -> String {
+        if case .link(let url) = LaunchTarget.resolve(raw) {
+            let address = url.absoluteString
+            guard let schemeEnd = address.range(of: "://") else { return address }
+            let rest = address[schemeEnd.upperBound...]
+            return String(rest.hasSuffix("/") ? rest.dropLast() : rest)
+        }
+        let folder = (raw as NSString).deletingLastPathComponent
+        if let key = Self.knownFolderKey(folder) { return key.loc }
+        return FileManager.default.displayName(atPath: folder)
+    }
+
+    private static func knownFolderKey(_ folder: String) -> String? {
+        switch folder {
+        case "/Applications", "/System/Applications":
+            return "launcher.folder.applications"
+        case "/Applications/Utilities", "/System/Applications/Utilities":
+            return "launcher.folder.utilities"
+        default:
+            break
+        }
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        switch folder {
+        case home + "/Documents": return "launcher.folder.documents"
+        case home + "/Downloads": return "launcher.folder.downloads"
+        case home + "/Desktop":   return "launcher.folder.desktop"
+        default:                  return nil
+        }
     }
 
     /// Reads and writes go through `AppLauncherStore` — the ONLY home of this data.

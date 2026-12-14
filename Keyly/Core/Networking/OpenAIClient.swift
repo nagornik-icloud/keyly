@@ -7,9 +7,9 @@ enum OpenAIClient {
     // MARK: - Text completion
 
     /// `temperature` is optional: proofreading tasks need zero, conversational ones the provider
-    /// default. Reasoning models (`gpt-5*`) REJECT any value ≠ 1 with a 400 — here it is silently
-    /// omitted, otherwise picking such a model would break processing entirely (the same pitfall
-    /// as `max_completion_tokens` during key validation).
+    /// default. Reasoning models REJECT any value ≠ 1 with a 400 unless their reasoning is switched
+    /// off — the rules live in `OpenAIModelQuirks`, otherwise picking such a model would break
+    /// processing entirely (the same pitfall as `max_completion_tokens` during key validation).
     static func complete(systemPrompt: String, userText: String, model: String, apiKey: String,
                          temperature: Double? = nil) async throws -> String {
         var body: [String: Any] = [
@@ -19,7 +19,10 @@ enum OpenAIClient {
                 ["role": "user", "content": userText]
             ]
         ]
-        if let temperature, acceptsTemperature(model: model) {
+        if let effort = OpenAIModelQuirks.reasoningEffort(model: model) {
+            body["reasoning_effort"] = effort
+        }
+        if let temperature, OpenAIModelQuirks.acceptsTemperature(model: model) {
             body["temperature"] = temperature
         }
         var request = URLRequest(url: chatURL)
@@ -45,21 +48,13 @@ enum OpenAIClient {
         return content
     }
 
-    // MARK: - Model quirks
-
-    /// Whether the model accepts the `temperature` parameter. `gpt-5*` reasoning models don't: they
-    /// answer 400 to any value other than 1, and the text processing request would fail entirely.
-    /// Both processing functions used to send `temperature: 0` unconditionally, and picking gpt-5
-    /// silently turned into "Polishing failed — text is raw".
-    private static func acceptsTemperature(model: String) -> Bool {
-        !model.hasPrefix("gpt-5")
-    }
-
     // MARK: - Audio transcription
 
+    /// `language` — ISO-639-1 code, or `nil` to let the model detect it ("Auto").
     static func transcribe(audioData: Data,
                            model: String,
                            prompt: String,
+                           language: String?,
                            apiKey: String,
                            filename: String = "audio.m4a") async throws -> String {
         let mimeType = mimeType(for: filename)
@@ -82,6 +77,12 @@ enum OpenAIClient {
         append("--\(boundary)\r\n")
         append("Content-Disposition: form-data; name=\"prompt\"\r\n\r\n")
         append("\(prompt)\r\n")
+
+        if let language {
+            append("--\(boundary)\r\n")
+            append("Content-Disposition: form-data; name=\"language\"\r\n\r\n")
+            append("\(language)\r\n")
+        }
 
         append("--\(boundary)--\r\n")
 
@@ -135,4 +136,24 @@ enum OpenAIClient {
 
 enum OpenAIError: Error {
     case emptyResponse
+}
+
+/// Request knobs that depend on the OpenAI model. Pure, so a test reads the same rule the request does.
+enum OpenAIModelQuirks {
+    /// Reasoning models that take `reasoning_effort: "none"`. Checked with real requests on
+    /// 13.12.2026 (Chat Completions, Keyly's typo-fix prompt): with `none` gpt-6-luna answers as fast
+    /// as gpt-4.1-mini did (median 1.5 s) and accepts `temperature`. Without it gpt-6-luna reasons on
+    /// `medium`, is slower, and answers 400 to `temperature: 0` — typo fixing would fail entirely.
+    static let reasoningOff: Set<String> = ["gpt-6-luna", "gpt-6.1-terra", "gpt-5.5"]
+
+    static func reasoningEffort(model: String) -> String? {
+        reasoningOff.contains(model) ? "none" : nil
+    }
+
+    /// Whether `temperature` may be sent. Other gpt-5* / gpt-6* models reason and reject any value
+    /// other than 1; both processing functions once sent `temperature: 0` unconditionally, and
+    /// picking gpt-5 silently turned into "Polishing failed — text is raw".
+    static func acceptsTemperature(model: String) -> Bool {
+        reasoningOff.contains(model) || !(model.hasPrefix("gpt-5") || model.hasPrefix("gpt-6"))
+    }
 }

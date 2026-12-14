@@ -50,11 +50,9 @@ struct TriggerTokenField: View {
         .onTapGesture { isFocused = true }
     }
 
+    /// The same tag as in the palette and the snippet list (`AbbreviationTag`), plus ✕.
     private func chip(_ trigger: String, at index: Int) -> some View {
-        HStack(spacing: 4) {
-            Text(trigger)
-                .font(Theme.Typography.mono(11))
-                .foregroundStyle(Theme.Colors.fg)
+        AbbreviationTag(text: trigger) {
             Button {
                 guard index < triggers.count else { return }
                 triggers.remove(at: index)
@@ -64,17 +62,13 @@ struct TriggerTokenField: View {
                     .font(.system(size: 8, weight: .bold))
                     .foregroundStyle(Theme.Colors.fgDim)
             }
-            .buttonStyle(.borderless)
+            .buttonStyle(.keylyBorderless)
             .help("snippets.editor.removeTrigger".loc)
         }
-        .padding(.leading, 8)
-        .padding(.trailing, 5)
-        .padding(.vertical, 4)
-        .background(Capsule().fill(Theme.Colors.accent.opacity(0.16)))
     }
 
     private var input: some View {
-        TextField("snippets.editor.triggerPlaceholder".loc, text: $draft)
+        TextField(keylyPlaceholder: "snippets.editor.triggerPlaceholder".loc, text: $draft)
             .textFieldStyle(.plain)
             .font(Theme.Typography.mono(11))
             .frame(minWidth: 90)

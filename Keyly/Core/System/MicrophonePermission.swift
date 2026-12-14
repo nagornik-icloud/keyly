@@ -13,6 +13,12 @@ public struct MicrophonePermission {
         return AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
     }
 
+    /// The system has not asked yet, so a press shows its dialog (button "Allow"). After a refusal
+    /// macOS never asks again — the only way left is System Settings (button "Open").
+    public static var canAsk: Bool {
+        AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined
+    }
+
     /// Checks and, if needed, requests microphone access.
     /// Returns the current status; the completion gets the final value (on the main thread).
     @discardableResult

@@ -142,15 +142,18 @@ extension Theme {
         static let shadowRadius: CGFloat = 16
         static let shadowY: CGFloat = 8
 
-        /// Shadow of the DICTATION PILL, denser than the shared one: the capsule has no border,
-        /// so the shadow alone holds its shape. Two layers: a wide halo and a short
-        /// contact shadow.
+        /// Shadow of the floating CAPSULES (`keylyPillPlate`), denser than the shared one: the
+        /// capsules have no edge, so the shadow alone holds their shape. Two layers: a wide halo
+        /// and a short contact shadow.
         static let pillShadowRadius: CGFloat = 24
         static let pillShadowY: CGFloat = 8
         static let pillShadowOpacity: Double = 0.55
         static let pillContactRadius: CGFloat = 6
         static let pillContactY: CGFloat = 2
         static let pillContactOpacity: Double = 0.35
+        /// Corner of a toast whose text runs past three lines: there a capsule's half-height
+        /// radius would cut into the first and last lines (see `ToastPlateShape`).
+        static let longToastRadius: CGFloat = 12
 
         /// Margin around the plate for the shadow. The shadow is not part of the layout size, so without margin
         /// the window edge clips it (a borderless window has no system shadow).

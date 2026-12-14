@@ -170,6 +170,119 @@ enum CaretProbe {
                       secure: secure, signals, context)
     }
 
+    // MARK: - Focus evidence (the strict field check of layout switch and typo fix)
+
+    /// What the keyboard focus ITSELF proves — the input of `InputFieldGate`.
+    struct FocusEvidence {
+        let element: AXUIElement?
+        /// The app that owns the focused element (Spotlight's process, not Finder underneath it).
+        let owner: NSRunningApplication?
+        let field: InputFieldGate.FocusField
+        let signals: [String]
+    }
+
+    /// Budget of the descent into a focused container: small on purpose — this runs on every
+    /// hotkey press, before any key is sent.
+    private static let containerScanBudget: TimeInterval = 0.08
+    private static let containerScanMax = 60
+    private static let containerScanDepth = 6
+
+    /// A light probe for the strict gate: a handful of AX calls on the keyboard focus.
+    ///
+    /// Unlike `resolve()` it takes NO weak evidence: no hit test at the last click (the click may be
+    /// eight seconds old and somewhere else), no walk from the window root (it finds a search box
+    /// somewhere on the page), no guess by app name. Those are fine for pasting a dictated text, but
+    /// layout switch and typo fix SELECT and RETYPE — outside a field that spoils the user's input.
+    static func focusEvidence() -> FocusEvidence {
+        var signals: [String] = []
+        guard AXIsProcessTrusted() else {
+            signals.append("ax_not_trusted")
+            return finishEvidence(nil, nil, .silent, signals)
+        }
+        // Keyly's own window (snippet editor, module prompt): ask AppKit directly. An AX query into
+        // our own process from the main actor waits for the main actor — it can only time out.
+        if NSApp.isActive {
+            let editable = (NSApp.keyWindow?.firstResponder as? NSTextView)?.isEditable ?? false
+            signals.append("own_app")
+            return finishEvidence(nil, NSRunningApplication.current, editable ? .proven : .notField, signals)
+        }
+        let front = NSWorkspace.shared.frontmostApplication
+        if let front { AXTreeWaker.wake(front) }
+
+        guard let focus = AXRead.keyboardFocus(frontmostPID: front?.processIdentifier) else {
+            signals.append("focus=none")
+            return finishEvidence(nil, front, .silent, signals)
+        }
+        let owner = focus.pid.flatMap { NSRunningApplication(processIdentifier: $0) } ?? front
+        signals.append("owner=\(owner?.bundleIdentifier ?? "?")")
+        let element = focus.element
+        AXUIElementSetMessagingTimeout(element, messagingTimeout)
+        let role = copyString(element, kAXRoleAttribute as CFString) ?? ""
+        signals.append("role=\(role.isEmpty ? "?" : role)")
+
+        // A web document is vetoed as plain page text — unless the document itself is editable
+        // (`<body contenteditable>`, web editors that make the whole area writable).
+        if role == "AXWebArea" {
+            let editable = isEditableDocument(element)
+            signals.append(editable ? "✓editable_document" : "✗web_page_text")
+            return finishEvidence(element, owner, editable ? .proven : .notField, signals)
+        }
+        if nonTextRoles.contains(role) {
+            signals.append("✗focus_role_veto")
+            return finishEvidence(element, owner, .notField, signals)
+        }
+        switch isTextInputElement(element, signals: &signals) {
+        case .yes:
+            return finishEvidence(element, owner, .proven, signals)
+        case .denied:
+            return finishEvidence(element, owner, .notField, signals)
+        case .unknown:
+            // Electron sometimes reports a container (AXGroup) as focused while the real field is
+            // inside. Only the descendant that ITSELF says it is focused counts — any other
+            // editable inside the container is just some other field on the screen.
+            if let inner = focusedEditable(inside: element, signals: &signals) {
+                return finishEvidence(inner, owner, .proven, signals)
+            }
+            signals.append("silent")
+            return finishEvidence(element, owner, .silent, signals)
+        }
+    }
+
+    private static func isEditableDocument(_ element: AXUIElement) -> Bool {
+        if copyBool(element, "AXEditable" as CFString) == true { return true }
+        if settable(element, kAXValueAttribute as CFString) == true { return true }
+        return copyValue(element, "AXEditableAncestor" as CFString) != nil
+    }
+
+    private static func focusedEditable(inside root: AXUIElement, signals: inout [String]) -> AXUIElement? {
+        let deadline = ProcessInfo.processInfo.systemUptime + containerScanBudget
+        var queue: [(AXUIElement, Int)] = elementArray(root, kAXChildrenAttribute as CFString).map { ($0, 1) }
+        var index = 0
+        while index < queue.count, index < containerScanMax, ProcessInfo.processInfo.systemUptime < deadline {
+            let (candidate, depth) = queue[index]; index += 1
+            AXUIElementSetMessagingTimeout(candidate, messagingTimeout)
+            if copyBool(candidate, kAXFocusedAttribute as CFString) == true, !isVetoed(candidate) {
+                var s: [String] = []
+                if isTextInputElement(candidate, signals: &s) == .yes {
+                    signals.append(contentsOf: s); signals.append("✓focused_inside(\(index))")
+                    return candidate
+                }
+            }
+            // The budget is checked again before descending: a hung app spends the full messaging
+            // timeout on every call, and the loop condition alone would let one more round through.
+            if depth < containerScanDepth, ProcessInfo.processInfo.systemUptime < deadline {
+                queue.append(contentsOf: elementArray(candidate, kAXChildrenAttribute as CFString).map { ($0, depth + 1) })
+            }
+        }
+        return nil
+    }
+
+    private static func finishEvidence(_ element: AXUIElement?, _ owner: NSRunningApplication?,
+                                       _ field: InputFieldGate.FocusField, _ signals: [String]) -> FocusEvidence {
+        // Not logged here: the gate logs its verdict together with these signals in one line.
+        return FocusEvidence(element: element, owner: owner, field: field, signals: signals)
+    }
+
     // MARK: - Focus
 
     private static func focusedElement(app: AXUIElement?, system: AXUIElement, signals: inout [String]) -> AXUIElement? {

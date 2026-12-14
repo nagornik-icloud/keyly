@@ -123,6 +123,33 @@ enum SnippetPlaceholders {
         token.spellings.reduce(text) { $0.replacingOccurrences(of: $1, with: value) }
     }
 
+    /// A chip token put into the snippet text at the caret, replacing the selection if there is one.
+    /// Returns the new text and where the caret goes — right after the token, as if it
+    /// had been typed.
+    ///
+    /// The chips used to APPEND to the end, so a token meant for the middle of the text had to be
+    /// cut and moved by hand — worst of all the cursor token, which exists precisely to sit in the
+    /// middle.
+    ///
+    /// No caret yet (the text was never clicked) — the end, as before. A selection that no longer
+    /// fits the text (it outlived an edit) is treated the same way rather than trusted: a range
+    /// past the end would crash on replacement.
+    static func inserting(_ token: String, into text: String,
+                          at selection: Range<String.Index>?) -> (text: String, caret: String.Index) {
+        guard let selection,
+              selection.lowerBound >= text.startIndex,
+              selection.upperBound <= text.endIndex else {
+            let appended = text + token
+            return (appended, appended.endIndex)
+        }
+        // The caret is rebuilt by UTF-16 offset: an index of the old string is not promised to be
+        // valid in the new one, and the text view counts in UTF-16 anyway.
+        let start = selection.lowerBound.utf16Offset(in: text)
+        var result = text
+        result.replaceSubrange(selection, with: token)
+        return (result, String.Index(utf16Offset: start + token.utf16.count, in: result))
+    }
+
     /// Whether the text has any placeholder — decides whether clipboard access and caret
     /// recalculation are needed.
     static func containsPlaceholders(_ content: String) -> Bool {

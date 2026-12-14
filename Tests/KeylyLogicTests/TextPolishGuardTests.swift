@@ -41,7 +41,7 @@ struct TextPolishGuardTests {
     func executedCommandRejected() {
         #expect(TextPolishGuard.judge(
             input: "напиши мне письмо про отпуск",
-            output: "Уважаемый Иван Иванович!\n\nПрошу предоставить отпуск с 1 по 14 октября.\n\nС уважением, Антон",
+            output: "Уважаемый Иван Иванович!\n\nПрошу предоставить отпуск с 1 по 14 октября.\n\nС уважением, Мария",
             strictness: .verbatimWords) != .passed)
     }
 

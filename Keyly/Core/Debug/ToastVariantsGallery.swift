@@ -14,7 +14,7 @@ struct ToastVariantsSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Space.xl) {
-            Text("Варианты тоста — в стиле пилюли: тёмная заливка, без светлой обводки, мягкая тень")
+            Text("Варианты тоста — в стиле пилюли: тёмная заливка, мягкая тень, без края")
                 .font(Theme.Typography.title(15))
                 .foregroundStyle(Theme.Colors.fg)
             Text("Каждый вариант показан на СВЕТЛОМ документе и на ТЁМНОМ редакторе — тост висит над чужим окном.")
@@ -67,30 +67,21 @@ struct ToastVariantsSheet: View {
 
 // MARK: - Variants
 
-/// Shared shell: the same capsule as the dictation pill — fill, no stroke, soft shadow.
+/// Shared shell: the real capsule recipe (`keylyPillPlate` — fill and soft shadow, no edge),
+/// so the variants are judged on the plate the capsules actually have.
 private struct PillPlate<Content: View>: View {
     var radius: CGFloat? = nil
     @ViewBuilder var content: Content
 
     var body: some View {
-        content
+        let padded = content
             .padding(.horizontal, Theme.Space.l)
             .padding(.vertical, Theme.Space.m)
-            .background {
-                let fill = Theme.Elevation.fill
-                if let radius {
-                    RoundedRectangle(cornerRadius: radius, style: .continuous).fill(fill)
-                } else {
-                    Capsule().fill(fill)
-                }
-            }
-            .compositingGroup()
-            .shadow(color: .black.opacity(Theme.Elevation.pillShadowOpacity),
-                    radius: Theme.Elevation.pillShadowRadius,
-                    y: Theme.Elevation.pillShadowY)
-            .shadow(color: .black.opacity(Theme.Elevation.pillContactOpacity),
-                    radius: Theme.Elevation.pillContactRadius,
-                    y: Theme.Elevation.pillContactY)
+        if let radius {
+            padded.keylyPillPlate(RoundedRectangle(cornerRadius: radius, style: .continuous))
+        } else {
+            padded.keylyPillPlate()
+        }
     }
 }
 

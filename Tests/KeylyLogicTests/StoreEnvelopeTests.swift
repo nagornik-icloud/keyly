@@ -64,7 +64,7 @@ struct StoreEnvelopeTests {
 
     @Test("Запись без необязательного поля НЕ роняет декод всего массива")
     func missingOptionalFieldDoesNotKillTheBatch() {
-        // An armed trigger found in an audit: `name` was required, and the first entry without it
+        // A latent failure: `name` was required, and the first entry without it
         // would have broken decoding of the WHOLE snippet array, working entries included.
         let mixed = Data(#"[{"id":1,"name":"есть имя"},{"id":2}]"#.utf8)
         guard case .ok(let items, _) = StoreEnvelope.decode(mixed, as: Item.self) else {

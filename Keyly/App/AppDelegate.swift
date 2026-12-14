@@ -7,6 +7,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     /// migration finishes before any other property can read UserDefaults.
     private let legacySettingsMigrated: Void = {
         LegacyDomainMigrator.runIfNeeded()
+        // After the domain copy (it may bring the old answer along): the "cloud while the model is
+        // missing" answer stops acting, the method stays as chosen: a local pick never goes to the cloud.
+        if !AppRunMode.isToolRun { LegacyCloudAnswerMigration.run(defaults: .standard) }
         #if DEBUG
         MainActor.assumeIsolated { DemoContent.seedIfActive() }
         #endif
@@ -18,6 +21,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private let realtimeIndicatorController = RealtimeIndicatorController()
     private let voiceErrorToastController = VoiceErrorToastController()
     private let badgeController = BadgeController()
+    private let resultPanelController = ResultPanelController()
+    private let missingKeyPresenter = MissingKeyToastPresenter()
     private let storeFailureAlert = StoreFailureAlert()
     private var accessMonitorTimer: Timer?
     private var lastAccessTrusted: Bool = false
@@ -35,6 +40,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // Read FIRST: the open-application Apple Event is current only while this method runs,
+        // and the single-instance check below may spin the run loop.
+        let launchKind = Self.currentLaunchKind()
         #if DEBUG
         // QA dump: deterministically render every state into .qa-shots/ and exit.
         // Gives a full visual pass without a manual walkthrough. See scripts/qa-capture.sh.
@@ -107,13 +115,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             }
             return
         }
-        // Mockups of the chosen concepts in REAL tokens — to see how they look live before
-        // deciding. NOT wired into the product: only a preview window and a snapshot, app
-        // navigation does not change.
-        if let concept = ProcessInfo.processInfo.environment["KEYLY_CONCEPT"], !concept.isEmpty {
-            Task { @MainActor in await ConceptShotter.run(concept) }
-            return
-        }
         if let shot = ProcessInfo.processInfo.environment["KEYLY_LIVESHOT"], !shot.isEmpty {
             Task { @MainActor in await LiveWindowCapture.run() }
             return
@@ -136,6 +137,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             NSApp.terminate(nil)
             return
         }
+        // Before any window: the permission shade and the dead-tap row read whether this launch
+        // follows an update. After the tool-run exits above, so a capture run doesn't count.
+        UpdatePermissionReminder.recordLaunch()
         LaunchAtLoginSync.reconcile()
         storeFailureAlert.startObserving()
         VoiceRecorder.removeLeftoverRecordings()
@@ -153,16 +157,15 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                                                name: .showWizardAgain,
                                                object: nil)
 
-        lastAccessTrusted = AccessibilityPermission.ensurePermission(prompt: true)
-        _ = MicrophonePermission.ensurePermission(prompt: true)
-        // The third permission without which NOT A SINGLE key arrives: "Input Monitoring".
-        // It is separate from Accessibility (`kTCCServiceListenEvent`) and used to be unchecked —
-        // the app reported "all set" with two permissions out of three while hotkeys stayed
-        // silent. Easily lost when the .app is replaced: the grant is tied to the signature.
-        if !InputMonitoringPermission.isGranted {
-            Log.warn(.app, "Мониторинг ввода не выдан — клавиши в event tap не придут")
-            InputMonitoringPermission.request()
-        }
+        // Launch only CHECKS, it asks for nothing. Asking used to happen here, on every launch:
+        // a newcomer got up to three system dialogs on top of a wizard that had not yet said what
+        // the app is, and someone who had refused the microphone got System Settings opened at
+        // every login. The requests now live where they are explained — the wizard's
+        // "Permissions" step and the buttons on the Readiness card and the permission shade.
+        //
+        // There is no "Input Monitoring" request: the key tap is an ACTIVE filter (`.defaultTap`,
+        // HotKeyManager), and key events in such a tap are governed by Accessibility.
+        lastAccessTrusted = AccessibilityPermission.ensurePermission(prompt: false)
         updateHotKeys(for: lastAccessTrusted)
         startAccessMonitor()
         #if DEBUG
@@ -180,17 +183,30 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         default: break
         }
         #endif
-        // First launch → wizard, afterwards always the main window. The flag is set by the
-        // "Done" button, not by the fact of showing: closed halfway — the wizard comes back.
+        // First launch → wizard; afterwards the main window on a manual launch and nothing at
+        // login (rules in `LaunchWindow`). The wizard flag is set by the "Done" button, not by the
+        // fact of showing: closed halfway — the wizard comes back.
         // Starter examples are seeded BEFORE the window shows: otherwise the user sees an empty
         // list and concludes the app can't do anything.
         StarterContent.seedIfNeeded()
 
-        if UserDefaults.standard.bool(forKey: SettingsKeys.wizardCompleted) {
-            showOnboarding()
-        } else {
-            showWizard()
+        switch LaunchWindow.choose(kind: launchKind,
+                                   wizardCompleted: UserDefaults.standard.bool(forKey: SettingsKeys.wizardCompleted),
+                                   accessibilityGranted: lastAccessTrusted) {
+        case .wizard: showWizard()
+        case .main:   showOnboarding()
+        case .none:   Log.info(.app, "Запуск при входе в систему — окно не открываю")
         }
+    }
+
+    /// How this process was started: the open-application Apple Event plus the parent process
+    /// (decision in `LaunchKind.resolve`).
+    private static func currentLaunchKind() -> LaunchKind {
+        let event = NSAppleEventManager.shared().currentAppleEvent
+        return LaunchKind.resolve(
+            eventID: event?.eventID,
+            launchProperty: event?.paramDescriptor(forKeyword: keyAEPropData)?.enumCodeValue,
+            parentBundleID: NSRunningApplication(processIdentifier: getppid())?.bundleIdentifier)
     }
 
     #if DEBUG
@@ -227,9 +243,26 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
     #endif
 
+    /// `pkill` / `killall` / launchd send SIGTERM, and AppKit does not turn it into `terminate:`:
+    /// the process just died, `applicationWillTerminate` never ran, and Chrome and Electron apps
+    /// stayed in the slow accessibility mode. `scripts/build-app.sh` stops the old copy exactly so.
+    private var sigtermSource: DispatchSourceSignal?
+
+    private func quitCleanlyOnSIGTERM() {
+        guard sigtermSource == nil else { return }
+        signal(SIGTERM, SIG_IGN)
+        let source = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+        source.setEventHandler { NSApp.terminate(nil) }
+        source.resume()
+        sigtermSource = source
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         accessMonitorTimer?.invalidate()
         HotKeyManager.shared.stop()
+        // Otherwise Chrome and Electron apps stay in the slower accessibility mode Keyly asked for
+        // until each of them is restarted.
+        AXTreeWaker.releaseAll()
         NotificationCenter.default.removeObserver(self)
     }
 
@@ -283,9 +316,19 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // The badge at the caret is the shared channel for short statuses of all text features.
         ErrorFixer.shared.badgePresenter = badgeController
         CustomModuleRunner.shared.badgePresenter = badgeController
-        // Popup for the "Show" output: the same controller that shows voice toasts — a second
-        // one would create two always-on-top windows with different geometry.
-        CustomModuleRunner.shared.toastPresenter = voiceErrorToastController
+        // The "Show" output gets a panel at the caret with Insert / Copy / Close, not a
+        // toast: a toast vanished after eight seconds together with the paid answer.
+        CustomModuleRunner.shared.resultPanelPresenter = resultPanelController
+        // "Needs an API key" is a toast whose click opens the key sheet on the feature's screen.
+        missingKeyPresenter.toastPresenter = voiceErrorToastController
+        missingKeyPresenter.onAddKey = { [weak self] context in
+            self?.showOnboarding(addKeyFor: context)
+        }
+        ErrorFixer.shared.missingKeyPresenter = missingKeyPresenter
+        CustomModuleRunner.shared.missingKeyPresenter = missingKeyPresenter
+        // Voice too: the recognition key (cloud methods) and the processing key ("Tidy up").
+        VoiceToTextManager.shared.missingKeyPresenter = missingKeyPresenter
+        TextPolisher.missingKeyPresenter = missingKeyPresenter
         VoiceToTextManager.shared.badgePresenter = badgeController
         SnippetService.shared.badgePresenter = badgeController
         AppLauncherService.shared.badgePresenter = badgeController
@@ -298,6 +341,17 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // a restart the app treated it as missing and said so only AFTER the user had dictated
         // a long phrase.
         Task { await LocalTranscriber.shared.warmUpIfDownloaded() }
+        // The recognition method is kept working: a key deleted while the app was closed is
+        // noticed now, not at the next hotkey press. `start` is idempotent.
+        VoiceModeReconciler.shared.toastPresenter = voiceErrorToastController
+        VoiceModeReconciler.shared.start()
+        // "Will say when it's ready": the end of a local model download is told with a toast; a
+        // click on a failure leads to the voice screen, where "Retry" is.
+        let openVoiceScreen: () -> Void = { [weak self] in self?.showOnboarding(selectedModule: .voiceToText) }
+        LocalModelDownloadNotifier.shared.toastPresenter = voiceErrorToastController
+        LocalModelDownloadNotifier.shared.onOpenVoiceScreen = openVoiceScreen
+        LocalModelDownloadNotifier.shared.start()
+        VoiceToTextManager.shared.onOpenVoiceScreen = openVoiceScreen
         TextSelector.badgePresenter = badgeController
         UndoActionService.shared.badgePresenter = badgeController
         // Polishing must explain refusals too: without this "Polish" silently returns the raw
@@ -308,9 +362,18 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         OperationGate.badgePresenter = badgeController
         CustomModuleRunner.shared.statusAnimator = menuBarController
         CustomModuleRunner.shared.errorPresenter = voiceErrorToastController
-        // Clicking the error toast opens Settings (where the key/model are configured).
-        voiceErrorToastController.onOpenSettings = { [weak self] in
-            self?.showOnboarding(openSettings: true)
+        // Clicking the error toast opens the place where that failure is fixed (`FixRoute`).
+        voiceErrorToastController.onOpenFix = { [weak self] place in
+            self?.openFix(place)
+        }
+    }
+
+    private func openFix(_ place: FixPlace) {
+        switch place {
+        case .feature(let context): showOnboarding(openFeature: context)
+        case .microphoneAccess:     MicrophonePermission.openMicrophoneSettings()
+        case .soundInput:           MicrophonePermission.openSoundSettings()
+        case .nowhere:              break
         }
     }
 
@@ -339,6 +402,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             if !hotKeysRunning {
                 HotKeyManager.shared.start()
                 ClickTracker.shared.start() // feeds the caret hit test in CaretProbe
+                quitCleanlyOnSIGTERM() // flags set in other apps are cleared even on `pkill`
+                AXTreeWaker.start() // Chromium/Electron build their AX tree before a hotkey is pressed
                 #if DEBUG
                 CaretProbeDebug.installIfEnabled() // ⌃⌥⌘P: manual runtime check of CaretProbe (KEYLY_CARET_DEBUG=1)
                 #endif
@@ -348,21 +413,24 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             if hotKeysRunning {
                 HotKeyManager.shared.stop()
                 ClickTracker.shared.stop()
+                // Chrome and Electron apps leave accessibility mode. macOS may already refuse the
+                // calls; what is not cleared now is cleared when the permission comes back or at quit.
+                AXTreeWaker.releaseAll()
                 hotKeysRunning = false
             }
         }
     }
 
 
-    /// The palette asks to open the window on snippets. The window may be closed — then it must
-    /// be shown first, otherwise nobody hears the notification and the press goes nowhere.
     /// Showing the wizard again from settings. The main window is hidden: two windows on top
     /// of each other leave the user unsure where they are and what to close.
     @objc private func handleShowWizardAgain() {
         onboardingWindow?.orderOut(nil)
-        showWizard()
+        showWizard(isReplay: true)
     }
 
+    /// The palette asks to open the window on snippets. The window may be closed — then it must
+    /// be shown first, otherwise nobody hears the notification and the press goes nowhere.
     @objc private func handleOpenSnippetInEditor(_ note: Notification) {
         showOnboarding()
         // Re-post AFTER showing: a freshly created window subscribes only now.
@@ -371,9 +439,19 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    func showOnboarding(selectedModule: ModuleKind? = nil, openSettings: Bool = false) {
+    /// `addKeyFor` — open the feature's screen with the "Add API key" sheet already on it (the
+    /// missing-key toast leads here). `openFeature` — open the screen where that feature's key and
+    /// model are chosen (an error toast leads here). `openItem` — open any section (a card of the
+    /// guide's "What else" step leads here).
+    func showOnboarding(selectedModule: ModuleKind? = nil, openSettings: Bool = false,
+                        addKeyFor: APIKeyContext? = nil, openFeature: APIKeyContext? = nil,
+                        openItem: NavItem? = nil) {
         onboardingViewModel.selectedModule = selectedModule
+        if selectedModule != nil { onboardingViewModel.moduleRequest += 1 }
         onboardingViewModel.openSettings = openSettings
+        onboardingViewModel.addKeyFor = addKeyFor
+        onboardingViewModel.openFeature = openFeature
+        onboardingViewModel.openItem = openItem
 
         let contentView = OnboardingView(
             model: onboardingViewModel,
@@ -436,12 +514,22 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     private var wizardWindow: NSWindow?
 
-    private func showWizard() {
-        let hosting = NSHostingController(rootView: WizardView(onFinish: { [weak self] in
+    /// `isReplay` — run again from Settings ("Show the guide again"). The "completed" flag is left as
+    /// it is: closed with the cross, a replay must not come back by itself at the next launch.
+    private func showWizard(isReplay: Bool = false) {
+        let hosting = NSHostingController(rootView: WizardView(onFinish: { [weak self] target in
             UserDefaults.standard.set(true, forKey: SettingsKeys.wizardCompleted)
             self?.wizardWindow?.close()
             self?.wizardWindow = nil
-            self?.showOnboarding()
+            // A "What else" link was clicked — the window opens on that link's section.
+            self?.showOnboarding(openItem: target?.navItem)
+        }, onClose: { [weak self] in
+            // The same as the red button did: the window goes and the "completed" flag is not
+            // touched — on the first run it stays unset, so the guide comes back on next launch.
+            self?.wizardWindow?.close()
+            self?.wizardWindow = nil
+            // A replay was opened from Settings, which hid the main window: back to where it was.
+            if isReplay { self?.showOnboarding() }
         }))
         let window = NSWindow(contentViewController: hosting)
         // No .resizable: the steps are laid out for a fixed size, and stretching leaves dead
@@ -450,12 +538,18 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         window.title = ""
         window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
+        // NO traffic-light buttons, as in the settings window: two windows of one
+        // app had different frames, and "Step N of 6" sat under the three buttons. The exit is
+        // the cross in the guide's own header (`WizardView.onClose`).
+        window.standardWindowButton(.closeButton)?.isHidden = true
+        window.standardWindowButton(.miniaturizeButton)?.isHidden = true
+        window.standardWindowButton(.zoomButton)?.isHidden = true
         // DISABLED: dragging list rows (snippets, launch targets) starts from the row background,
         // and window dragging hijacked the gesture — the whole window moved instead of the row.
         // The title bar is still there for moving the window, which is enough.
         window.isMovableByWindowBackground = false
         applyThemeBackground(window)
-        window.setContentSize(CGSize(width: 620, height: 480))
+        window.setContentSize(WizardView.windowSize)
         window.center()
         window.isReleasedWhenClosed = false
         wizardWindow = window

@@ -68,7 +68,7 @@ final class AppLauncherService {
     }
 
     private func report(failure shortcut: AppLaunchShortcut) {
-        badgePresenter?.showBadge(BadgeText.launchFailed, kind: .warning)
+        badgePresenter?.showBadge(BadgeText.launchFailed)
     }
 
     private static func bundleId(at url: URL) -> String? {

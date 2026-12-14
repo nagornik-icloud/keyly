@@ -1,8 +1,8 @@
 import Foundation
 import Carbon
 
-/// System keyboard layouts via TIS. A thin adapter: all pair and direction logic lives in
-/// `KeyboardLayoutPair` / `LayoutMapper` and is covered by tests.
+/// System keyboard layouts via TIS. A thin adapter: all pair, direction and conversion logic
+/// lives in `KeyboardLayoutPair` / `LayoutConversion` and is covered by tests.
 ///
 /// Replaces the old "switch to the NEXT one in the cycle": with three or more layouts
 /// installed, cycling sent the system to an unrelated source (Ukrainian, emoji, a second
@@ -12,7 +12,8 @@ enum KeyboardLayoutService {
 
     /// The chosen pair survives restarts: auto-detection runs only the first time; after that
     /// it's the user's choice (module screen) and must not be silently overridden.
-    private static let pairKey = "layoutSwitchPair"
+    /// Not private: the pair picker watches this key to redraw on a change.
+    static let pairKey = "layoutSwitchPair"
 
     // MARK: - Pair
 
@@ -70,6 +71,70 @@ enum KeyboardLayoutService {
     static func currentLayout() -> LayoutMapper.Layout? {
         guard let pair, let id = currentSourceID() else { return nil }
         return pair.layout(for: id)
+    }
+
+    // MARK: - Conversion table
+
+    /// Conversion by the CHOSEN pair, read from the layouts themselves (the word
+    /// used to go through the built-in "US ↔ Russian (Mac)" table whatever the pair was).
+    /// Falls back to that table when there is no pair or a layout has no key data.
+    ///
+    /// Cached per pair and keyboard type: building asks the system for ~100 key translations,
+    /// and the ISO/ANSI type moves two keys (§ and `), so a plugged-in keyboard gets a fresh table.
+    static func conversion() -> LayoutConversion {
+        guard let pair else { return .builtIn }
+        let keyboardType = UInt32(LMGetKbdType())
+        if let cached = cachedConversion, cached.pair == pair, cached.keyboardType == keyboardType {
+            return cached.table
+        }
+        guard let en = keyMap(sourceID: pair.enSourceID, keyboardType: keyboardType),
+              let ru = keyMap(sourceID: pair.ruSourceID, keyboardType: keyboardType) else {
+            Log.warn(.layout, "Нет данных клавиш у раскладок пары — перевод по встроенной таблице US ↔ Русская")
+            return .builtIn
+        }
+        let table = LayoutConversion(en: en, ru: ru)
+        cachedConversion = (pair, keyboardType, table)
+        return table
+    }
+
+    private static var cachedConversion: (pair: KeyboardLayoutPair, keyboardType: UInt32, table: LayoutConversion)?
+
+    /// Typing keys of the main block: letters, digits and punctuation. Return, Tab and Space
+    /// type the same thing in every layout and are left out.
+    private static let typingKeyCodes: [UInt16] = (0...50).map(UInt16.init).filter { ![36, 48, 49].contains($0) }
+
+    private static func keyMap(sourceID target: String, keyboardType: UInt32) -> LayoutKeyMap? {
+        guard let source = selectableSources().first(where: { sourceID(of: $0) == target }),
+              let raw = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData) else { return nil }
+        let data = Unmanaged<CFData>.fromOpaque(raw).takeUnretainedValue() as Data
+        return data.withUnsafeBytes { buffer -> LayoutKeyMap? in
+            guard let layout = buffer.baseAddress?.assumingMemoryBound(to: UCKeyboardLayout.self) else { return nil }
+            let keys = typingKeyCodes.map { code in
+                LayoutKeyMap.Key(code: code,
+                                 plain: character(layout, code: code, shift: false, keyboardType: keyboardType),
+                                 shifted: character(layout, code: code, shift: true, keyboardType: keyboardType))
+            }
+            return LayoutKeyMap(keys: keys)
+        }
+    }
+
+    /// The character a key types, dead keys taken as their own spacing character. `nil` for
+    /// nothing, several characters, or a control/space character.
+    private static func character(_ layout: UnsafePointer<UCKeyboardLayout>, code: UInt16,
+                                  shift: Bool, keyboardType: UInt32) -> Character? {
+        var deadKeyState: UInt32 = 0
+        var length = 0
+        var chars = [UniChar](repeating: 0, count: 4)
+        let modifiers: UInt32 = shift ? UInt32(shiftKey >> 8) & 0xFF : 0
+        let status = UCKeyTranslate(layout, code, UInt16(kUCKeyActionDown), modifiers, keyboardType,
+                                    OptionBits(kUCKeyTranslateNoDeadKeysBit), &deadKeyState,
+                                    chars.count, &length, &chars)
+        guard status == noErr, length > 0 else { return nil }
+        let string = String(utf16CodeUnits: chars, count: length)
+        guard string.count == 1, let ch = string.first,
+              !ch.isWhitespace, !(ch.unicodeScalars.first?.properties.generalCategory == .control)
+        else { return nil }
+        return ch
     }
 
     // MARK: - Switching

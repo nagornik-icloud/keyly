@@ -20,18 +20,8 @@ struct RealtimeIndicatorView: View {
             // The capsule looks THE SAME as the batch recording pill. Two states
             // of one feature used to look different:
             // a rectangular plate in streaming mode and a capsule in batch mode.
-            // No border, the shadow holds the shape, exactly like the batch pill.
-            // One recipe for both, so they do not drift apart.
-            .background(
-                Capsule()
-                    .fill(Theme.Elevation.fill)
-                    .shadow(color: .black.opacity(Theme.Elevation.pillShadowOpacity),
-                            radius: Theme.Elevation.pillShadowRadius,
-                            y: Theme.Elevation.pillShadowY)
-                    .shadow(color: .black.opacity(Theme.Elevation.pillContactOpacity),
-                            radius: Theme.Elevation.pillContactRadius,
-                            y: Theme.Elevation.pillContactY)
-            )
+            // No edge, the shadow holds the shape — one recipe for both, so they do not drift apart.
+            .keylyPillPlate()
             .fixedSize()
             .animation(KeylyMotion.emphasis, value: isConnecting)
             .animation(KeylyMotion.emphasis, value: isFinalizing)
@@ -40,8 +30,9 @@ struct RealtimeIndicatorView: View {
             }
     }
 
-    /// Total capsule height: needed by whoever computes where neighboring surfaces go.
-    static var capsuleHeight: CGFloat { VoiceWave.height + 24 }
+    /// Total capsule height: needed by whoever computes where neighboring surfaces go. The window
+    /// spans the whole screen, so the capsule is never measured — its height is computed here.
+    static var capsuleHeight: CGFloat { VoiceWave.height + 2 * Theme.Space.m }
 
     /// While connecting to the Realtime API there is no recording yet: show a neutral
     /// spinner, NOT a red dot + wave, so it cannot be mistaken for recording.

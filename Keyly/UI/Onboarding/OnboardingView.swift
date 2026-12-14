@@ -56,7 +56,19 @@ enum ModuleKind: Hashable, CaseIterable {
 
 final class OnboardingViewModel: ObservableObject {
     @Published var selectedModule: ModuleKind?
+    /// Bumped on every request to open a module screen. `selectedModule` alone fires `onChange`
+    /// only when the value CHANGES: after a toast led to "Voice" and the person walked off to
+    /// Snippets, a second toast set the same `.voiceToText` — and the window stayed on Snippets.
+    @Published var moduleRequest = 0
     @Published var openSettings: Bool
+    /// A feature refused for lack of a key, and its toast was clicked: open that feature's screen
+    /// with the "Add API key" sheet on it. Consumed (set back to nil) by the view.
+    @Published var addKeyFor: APIKeyContext?
+    /// An error toast was clicked: open the screen where this feature's key and model are chosen.
+    /// Consumed (set back to nil) by the view.
+    @Published var openFeature: APIKeyContext?
+    /// A card of the guide's "What else" step was clicked: open that section. Consumed by the view.
+    @Published var openItem: NavItem?
     /// DEBUG QA screenshots: explicit start screen without env (see ScreenSnapshotExporter).
     var initialSelection: NavItem? = nil
 
@@ -72,6 +84,10 @@ enum NavItem: Hashable {
     case settings
     case custom(UUID)
     case snippets
+    /// The list of custom modules ("Custom commands").
+    case commands
+    /// The AI keys section.
+    case keys
 
     /// Stable key for accessibility identifiers.
     ///
@@ -85,6 +101,19 @@ enum NavItem: Hashable {
         case .settings:          return "settings"
         case .snippets:          return "snippets"
         case .custom(let id):    return "custom.\(id.uuidString)"
+        case .commands:          return "commands"
+        case .keys:              return "keys"
+        }
+    }
+
+    /// The sidebar row lit while this screen is open. Two screens have no row of their own: typos
+    /// live on the "Layout & typos" screen, a custom command opens from "Custom commands" — without
+    /// this nothing in the sidebar would say where the person is.
+    var sidebarItem: NavItem {
+        switch self {
+        case .module(.errorFix): return .module(.layoutSwitch)
+        case .custom:            return .commands
+        default:                 return self
         }
     }
 }
@@ -108,10 +137,14 @@ struct OnboardingView: View {
     @AppStorage(SettingsKeys.voiceLanguage) var voiceLanguage: String = VoiceLanguage.default.rawValue
     @AppStorage(SettingsKeys.voiceIndicatorShowTimer) var voiceIndicatorShowTimer: Bool = true
     @AppStorage(SettingsKeys.voiceKeepInClipboard) var voiceKeepInClipboard: Bool = true
+    /// The recognition method — observed so the voice rows that depend on it redraw on a change.
+    @AppStorage(SettingsKeys.voiceRecognitionMode) var voiceRecognitionModeRaw: String = VoiceRecognitionMode.default.rawValue
     @AppStorage(SettingsKeys.layoutEnabled) var layoutModuleEnabled: Bool = true
     @AppStorage(SettingsKeys.errorFixEnabled) var errorFixModuleEnabled: Bool = true
     @AppStorage(SettingsKeys.voiceEnabled) var voiceModuleEnabled: Bool = true
     @AppStorage(SettingsKeys.appLauncherEnabled) var appLauncherModuleEnabled: Bool = true
+    /// Observed for redraw only; written through `AXTreeWakeSetting`, which tells `AXTreeWaker`.
+    @AppStorage(SettingsKeys.wakeAccessibilityTree) var wakeAccessibilityTree: Bool = true
 
     @ObservedObject var model: OnboardingViewModel
     var onClose: () -> Void = {}
@@ -120,13 +153,11 @@ struct OnboardingView: View {
     @State var selection: NavItem = .overview
     @State var hasAccessibilityAccess: Bool = AccessibilityPermission.isTrusted
     @State var hasMicrophoneAccess: Bool = MicrophonePermission.isAuthorized
-    /// The third system permission — in `@State`, like the other two.
-    ///
-    /// The first version read `InputMonitoringPermission.isGranted` directly in a computed
-    /// property. SwiftUI does not observe system permissions: the "needs setup" row would keep
-    /// hanging AFTER access was granted, until the screen redrew for some other reason. So the
-    /// app would lie the other way — now about something not fixed.
-    @State var hasInputMonitoring: Bool = InputMonitoringPermission.isGranted
+    /// The key tap's alarm and its cause, mirrored from `HotKeyManager` on its notification:
+    /// the manager is not observable, and read directly the Readiness row appeared only when
+    /// something else happened to redraw the window.
+    @State var tapAlarm: Bool = HotKeyManager.shared.tapIsUnhealthy
+    @State var tapKeysStripped: Bool = HotKeyManager.shared.keysStrippedBySystem
     @StateObject var apiKeyStore = APIKeyStore.shared
     /// Observe the language: a change must redraw the screen IMMEDIATELY, without restarting the app.
     @StateObject var languageManager = LanguageManager.shared
@@ -137,8 +168,8 @@ struct OnboardingView: View {
     @State var rotatingKeyId: UUID?
     @State var rotatedValue: String = ""
     @State var newKeyProvider: APIProvider = .openai
-    @State var newKeyName: String = ""
-    @State var newKeyValue: String = ""
+    /// The picker the "add key" sheet was opened from (`nil` — the keys screen).
+    @State var newKeyContext: APIKeyContext?
     @State var lastReportedSize: CGSize = .zero
     @State var appLaunchShortcuts: [AppLaunchShortcut] = []
     /// Stats reset confirmation — an irreversible action next to everyday ones.
@@ -153,15 +184,21 @@ struct OnboardingView: View {
     @State var draggingShortcutId: UUID?
     /// Draft of the "Paste a link" field on the launcher screen.
     @State var launcherLinkDraft: String = ""
-    /// Which dashboard sections are fully expanded.
-    @State var expandedOverviewSections: Set<String> = []
     /// Snippet search string.
     @State var snippetQuery: String = ""
     /// App pause — the window must show it.
     @State var isPaused: Bool = AppPause.isPaused
+    /// The local model's state without the percent (`LocalModelState.withoutProgress`). The window
+    /// did not watch the model at all: after a download the Overview card, the module header and
+    /// the try-out went on saying "not downloaded" until something else redrew them. Everything in
+    /// the window that depends on the model reads THIS, so a change of state redraws it.
+    @State var localModelState: LocalModelState = LocalTranscriber.shared.state.withoutProgress
+    /// The window's copy of "the model files are on disk": read through state so the window
+    /// redraws when they go — a delete may leave `localModelState` unchanged.
+    @State var localModelOnDisk: Bool = LocalTranscriber.isDownloadedOnDisk
     /// Show the self-lockout warning.
     @State var menuBarHideWarning = false
-    /// The "my modules" sidebar item being dragged.
+    /// The custom command row being dragged on the "Custom commands" screen.
     @State var draggingModuleId: UUID?
     /// The version whose "What's new" the user has already seen.
     @AppStorage(SettingsKeys.seenVersion) var seenVersion: String = ""
@@ -170,9 +207,27 @@ struct OnboardingView: View {
     /// another screen and coming back. NOT kept between launches — someone coming back
     /// tomorrow expects a clean screen, not yesterday's filter.
     @State var sessionState = ScreenSessionState()
-    /// Whether the "My modules" group and its search are expanded (only from nine modules on).
-    @State var myModulesExpanded = true
-    @State var myModulesQuery = ""
+    /// Search on the "Custom commands" screen (shown from nine commands on).
+    @State var commandsQuery = ""
+    /// Bumped by a request to open "Layout & typos" at a card: when the screen already shows that
+    /// card's `NavItem`, the selection does not change, and nothing else would scroll back to it.
+    @State var layoutTyposScrollRequest = 0
+    /// Where the "Voice" screen scrolls once: the keys step after a key error or a missing-key toast,
+    /// the top (step 1, the model) after a model toast — also when "Voice" is already open and
+    /// scrolled, where the selection does not change. Taken and cleared by the screen.
+    @State var voiceScrollTarget: String?
+    /// Bumped with every request, so a repeated one to the same place still moves the screen.
+    @State var voiceScrollSerial = 0
+    /// "Launch at login" was switched on, but macOS waits for the person to allow it in System
+    /// Settings → Login Items: the switch stays off and a line under it says where to allow it.
+    @State var launchAtLoginNeedsApproval = false
+    /// A command just created from "Custom commands": its name field takes the focus once its
+    /// screen is up, so typing names it at once instead of leaving "New command".
+    @State var pendingCommandNameFocus: UUID?
+    @FocusState var focusedCommandName: UUID?
+    /// Commands started with "From scratch" on the empty list: their screen opens on the
+    /// settings, not on the same choice of a start a second time.
+    @State var commandsStartedFromScratch: Set<UUID> = []
     /// "Advanced" is COLLAPSED on every screen opening — @State, not @AppStorage: a remembered
     /// "expanded" state would expose dangerous actions to an accidental click. Except during capture.
     ///
@@ -188,7 +243,6 @@ struct OnboardingView: View {
         #endif
     }()
     @State var showHotkeyResetConfirm = false
-    @State var tipsExpanded: Bool = true  // "How it works" — expanded by default
     @State var snippetBeforeEdit: [UUID: Snippet] = [:]
     @State var unsavedSnippetIds: Set<UUID> = []
     /// Hotkey assignment conflict. Not an alert: a modal took the user away from the field,
@@ -210,6 +264,8 @@ struct OnboardingView: View {
         #endif
     }()
     @State var validationStatus: [UUID: ValidationState] = [:]
+    /// Models each key can't use, from its last check — the module screens that picked one say so.
+    @State var keyBadModels: [UUID: [String]] = [:]
     /// The "Microphone, overlay, language" section is collapsed. Capture also needs the expanded
     /// view: its contents made it into NO capture, and issues with a dead microphone picker
     /// could not be verified three times in a row — in the end the source had to be patched by
@@ -222,30 +278,32 @@ struct OnboardingView: View {
         #endif
     }()
 
-    /// Close cross in the top-right corner.
+    /// Close cross in the TOP-LEFT corner, in the sidebar's empty top strip.
     ///
-    /// The window has no traffic-light buttons, so until now it could only be closed with
-    /// Esc or ⌘W — someone not knowing the shortcut had no way at all. The button performs
-    /// the same action as the keys: introduces nothing new, just makes the existing exit
-    /// visible.
+    /// The window has no traffic-light buttons, so without the cross it could only be closed
+    /// with Esc or ⌘W — someone not knowing the shortcut had no way at all. The button performs
+    /// the same action as the keys.
+    ///
+    /// Why the left corner. Top-right, the cross floated over content with no place of its own:
+    /// it covered the corner of every screen's header card (14×15pt) and stood 7.5pt from the
+    /// snippet editor's "⋯" — aiming for the menu closed the window. Top-left is where a Mac
+    /// window keeps its close button, and the strip there (`sidebar`'s 28pt inset + 4pt padding
+    /// above the first row) was reserved for window buttons and held nothing — so no screen
+    /// moves. The click target keeps the product minimum of 26pt.
+    ///
+    /// The circle's center is where macOS centers its own close button, the same distance from the
+    /// top and from the left (`WindowCloseButton.systemCenterFromEdge`). Centered on the sidebar
+    /// icon column instead, it stood 15pt from the left and 6pt from the top — off the corner.
     private var closeButton: some View {
-        Button {
+        // Look and corner are shared with the guide's window (`WindowCloseButton`).
+        WindowCloseButton {
             NotificationCenter.default.post(name: .closeOnboardingWindow, object: nil)
-        } label: {
-            Image(systemName: "xmark")
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(Theme.Colors.fgMuted)
-                .frame(width: 26, height: 26)
-                .background(Circle().fill(Theme.Colors.surfaceHover))
-                .overlay(Circle().stroke(Theme.Colors.border, lineWidth: 1))
         }
-        .buttonStyle(.plain)
-        .help("common.close".loc)
-        .accessibilityLabel("common.close".loc)
-        .padding(Theme.Space.m)
+        .padding(.leading, WindowCloseButton.cornerPadding)
+        .padding(.top, WindowCloseButton.cornerPadding)
         // TOP OF THE WINDOW, not the safe area. A `.fullSizeContentView` window draws to the
         // very edge, but SwiftUI layout by default insets from the title bar strip —
-        // and the cross sat 12pt from the right but ~40pt from the top. Insets match only
+        // the cross would sit ~28pt lower, on top of the first sidebar row. Insets match only
         // when measured from the same edge.
         .ignoresSafeArea(edges: .top)
     }
@@ -256,8 +314,8 @@ struct OnboardingView: View {
     var body: some View {
         NavigationSplitView {
             sidebar
-                .frame(minWidth: 220, idealWidth: 220, maxWidth: 260)
-                .navigationSplitViewColumnWidth(min: 220, ideal: 220, max: 260)
+                .frame(minWidth: Self.sidebarWidth, idealWidth: Self.sidebarWidth, maxWidth: 260)
+                .navigationSplitViewColumnWidth(min: Self.sidebarWidth, ideal: Self.sidebarWidth, max: 260)
         } detail: {
             ZStack {
                 Theme.Colors.bg
@@ -278,7 +336,6 @@ struct OnboardingView: View {
                     detailContent
                         .contentMargins(.vertical, Theme.Space.xl, for: .scrollContent)
                         .padding(.horizontal, Theme.Space.xl)
-                        .contentEdgeFade()
                 }
                 // The app has no scroll bars: on the right they were noise on every
                 // screen.
@@ -286,10 +343,10 @@ struct OnboardingView: View {
                 // The edge fade CAME BACK on explicit request — but differently from
                 // before: back then it was "a foreign black bar covering content",
                 // now it is a soft gradient only where content actually continues.
-                // The recipe lives in `ContentEdgeFade`.
+                // The recipe lives in `ContentEdgeFade`; each screen's scroll view carries it,
+                // so the band never lies over a row pinned outside the scroll.
                 .scrollIndicators(.hidden)
             }
-            .overlay(alignment: .topTrailing) { closeButton }
             .animation(KeylyMotion.emphasis, value: selection)
         }
         .navigationSplitViewStyle(.balanced)
@@ -297,6 +354,15 @@ struct OnboardingView: View {
         .tint(Theme.Colors.accent)
         .onReceive(NotificationCenter.default.publisher(for: AppPause.changed)) { _ in
             isPaused = AppPause.isPaused
+        }
+        // Only a change of state, not every percent: rows that show the percent watch the model
+        // themselves (`ReadinessLocalModelRow`, the model row on the voice screen).
+        .onReceive(LocalTranscriber.shared.$state.map(\.withoutProgress).removeDuplicates()) { state in
+            localModelState = state
+            localModelOnDisk = LocalTranscriber.isDownloadedOnDisk
+        }
+        .onReceive(NotificationCenter.default.publisher(for: LocalTranscriber.filesChanged)) { _ in
+            localModelOnDisk = LocalTranscriber.isDownloadedOnDisk
         }
         // Entry from the palette: open the snippets section and expand the right one,
         // or create a new one — both paths must bring the user to where they see the result.
@@ -327,7 +393,6 @@ struct OnboardingView: View {
             reloadAppLaunchShortcutsFromDefaults()
             hasAccessibilityAccess = AccessibilityPermission.isTrusted
             hasMicrophoneAccess = MicrophonePermission.isAuthorized
-            hasInputMonitoring = InputMonitoringPermission.isGranted
             customModules = CustomModuleStore.load()
             snippets = SnippetStore.load()
             if let initial = model.initialSelection {
@@ -338,6 +403,9 @@ struct OnboardingView: View {
             } else if let module = model.selectedModule {
                 selection = .module(module)
             }
+            consumeAddKeyRequest()
+            consumeOpenFeatureRequest()
+            consumeOpenItemRequest()
             #if DEBUG
             switch ProcessInfo.processInfo.environment["KEYLY_SCREEN"] {
             case "snippets": selection = .snippets
@@ -358,32 +426,42 @@ struct OnboardingView: View {
         ) { _ in
             let trusted = AccessibilityPermission.isTrusted
             let micGranted = MicrophonePermission.isAuthorized
-            let inputMonitoring = InputMonitoringPermission.isGranted
-            var shouldReturnToOverview = false
-            if inputMonitoring != hasInputMonitoring {
-                hasInputMonitoring = inputMonitoring
-                if !inputMonitoring { shouldReturnToOverview = true }
-            }
             if trusted != hasAccessibilityAccess {
                 hasAccessibilityAccess = trusted
-                if !trusted { shouldReturnToOverview = true }
+                if !trusted { selection = .overview }
             }
+            // A revoked microphone does NOT pull the person off the screen they are on: it blocks
+            // nothing but dictation, and the Readiness row tells about it on Overview.
             if micGranted != hasMicrophoneAccess {
                 hasMicrophoneAccess = micGranted
-                if !micGranted { shouldReturnToOverview = true }
             }
-            if shouldReturnToOverview { selection = .overview }
+            // Allowed in System Settings meanwhile: the switch turns on by itself.
+            if launchAtLoginNeedsApproval, LaunchAtLogin.current == .on {
+                launchAtLogin = true
+                launchAtLoginNeedsApproval = false
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .eventTapHealthChanged)) { _ in
+            tapAlarm = HotKeyManager.shared.tapIsUnhealthy
+            tapKeysStripped = HotKeyManager.shared.keysStrippedBySystem
         }
         .onChange(of: model.selectedModule) { _, newValue in
-            if let module = newValue {
-                selection = .module(module)
-            } else if !model.openSettings {
+            if newValue == nil, !model.openSettings {
                 selection = .overview
             }
         }
+        .onChange(of: model.moduleRequest) { _, _ in
+            if let module = model.selectedModule {
+                selection = .module(module)
+                layoutTyposScrollRequest += 1
+                // A model toast leads here: step 1 is at the top, under the shortcut.
+                if module == .voiceToText { requestVoiceScroll(to: Self.moduleTopAnchor) }
+            }
+        }
+        // A command gone (deleted, or replaced by an import) — back to the list it was opened from.
         .onChange(of: customModules) { _, modules in
             if case .custom(let id) = selection, modules.first(where: { $0.id == id }) == nil {
-                selection = .overview
+                selection = .commands
             }
         }
         .onChange(of: model.openSettings) { _, newValue in
@@ -392,9 +470,22 @@ struct OnboardingView: View {
                 model.openSettings = false
             }
         }
-        .onChange(of: selection) { _, newValue in
-            if newValue == .settings {
-                validateAllStoredKeys(forceReset: true)
+        .onChange(of: model.addKeyFor) { _, _ in
+            consumeAddKeyRequest()
+        }
+        .onChange(of: model.openFeature) { _, _ in
+            consumeOpenFeatureRequest()
+        }
+        .onChange(of: model.openItem) { _, _ in
+            consumeOpenItemRequest()
+        }
+        // The network key check runs where the keys are: on opening "AI keys" (`apiKeysScreen`).
+        .onChange(of: selection) { oldValue, newValue in
+            // "Advanced" collapses on leaving Settings — the promise "collapsed on every opening"
+            // held only per window: once expanded, it stayed expanded on every return, with reset
+            // and import a click away.
+            if oldValue == .settings, newValue != .settings {
+                advancedExpanded = false
             }
             // Leaving a screen — remember what was on it; coming back — restore it.
             // Otherwise someone who popped into settings for a key loses their search and
@@ -419,44 +510,21 @@ struct OnboardingView: View {
                     .onChange(of: geo.size) { _, newValue in reportSizeIfNeeded(newValue) }
             }
         )
+        // The shade covers the window ONLY without Accessibility: without it no feature works at
+        // all. The microphone used to raise the same shade, so someone who skipped it in the
+        // wizard ("can be granted later") lost the whole window — layout, snippets, keys — over
+        // the one feature they don't use. A missing microphone is a Readiness row on Overview.
         .overlay(alignment: .center) {
-            if !hasAccessibilityAccess || !hasMicrophoneAccess {
-                ZStack {
-                    Rectangle()
-                        .fill(.regularMaterial)
-                        .ignoresSafeArea()
-                        .blur(radius: 2)
-                        .overlay(Color.black.opacity(0.25))
-                        .allowsHitTesting(true)
-
-                    VStack(spacing: 18) {
-                        if !hasAccessibilityAccess {
-                            permissionCard(
-                                icon: "lock.shield",
-                                title: "permission.ax.title".loc,
-                                message: "permission.ax.message".loc,
-                                tint: dangerColor
-                            ) {
-                                AccessibilityPermission.openAccessibilitySettings()
-                                _ = AccessibilityPermission.ensurePermission(prompt: true)
-                            }
-                        }
-                        if !hasMicrophoneAccess {
-                            permissionCard(
-                                icon: "mic.fill",
-                                title: "permission.mic.title".loc,
-                                message: "permission.mic.message".loc,
-                                tint: Theme.Colors.warning
-                            ) {
-                                MicrophonePermission.ensurePermission(prompt: true) { granted in
-                                    hasMicrophoneAccess = granted
-                                }
-                            }
-                        }
-                    }
+            if !hasAccessibilityAccess {
+                AccessibilityVeilView {
+                    AccessibilityPermission.openAccessibilitySettings()
+                    _ = AccessibilityPermission.ensurePermission(prompt: true)
                 }
             }
         }
+        // After the shade, so it stays ABOVE it: without Accessibility the shade swallowed every
+        // click, and the window again had no visible way out but Esc and ⌘W.
+        .overlay(alignment: .topLeading) { closeButton }
         .sheet(isPresented: $showAddKeySheet) {
             addKeySheet
                 .frame(minWidth: 420)
@@ -481,39 +549,63 @@ struct OnboardingView: View {
     ///    after adding `.accessibilityIdentifier` there were ZERO addressable nodes, i.e.
     ///    UI automation was impossible by construction;
     /// 3. `List` imposed its own column width: 300pt instead of the intended 220.
-    /// The same info the colored dot and counter carry — in words for the screen reader.
-    /// Empty if the item has nothing to say beyond its title.
+    ///
+    /// The same info the colored dot and counter carry — in words for the screen reader and the
+    /// tooltip. Empty if the item has nothing to say beyond its title.
     func sidebarStateDescription(for item: NavItem) -> String {
         switch item {
+        case .module(.layoutSwitch), .module(.errorFix):
+            // Which card it is about: "needs setup" alone sends the person hunting on a screen of two.
+            return Self.layoutTyposModules.compactMap { module in
+                moduleAttention(module).labelKey.map { "\(module.title): \($0.loc)" }
+            }.joined(separator: ", ")
+        case .module(.appLauncher):
+            let count = appLaunchShortcuts.isEmpty ? nil : "overview.appsCount".loc(appLaunchShortcuts.count)
+            return [moduleAttention(.appLauncher).labelKey?.loc, count].compactMap { $0 }.joined(separator: ", ")
         case .module(let kind):
             return moduleAttention(kind).labelKey?.loc ?? ""
-        case .custom(let id):
-            guard let module = customModules.first(where: { $0.id == id }) else { return "" }
-            let attention = ModuleAttention.resolve(
-                isEnabled: module.isEnabled,
-                hasHotKey: module.hotKey != nil,
-                needsKey: true,
-                hasKey: apiKeyStore.entry(for: apiKeyStore.currentSelection(
-                    for: .customModule(module.id))) != nil)
-            return attention.labelKey?.loc ?? ""
+        case .commands:
+            let count = customModules.isEmpty ? nil : "sidebar.commands.count".loc(customModules.count)
+            return [commandsAttention.labelKey?.loc, count].compactMap { $0 }.joined(separator: ", ")
         case .snippets:
-            return snippets.isEmpty ? "" : String(snippets.count)
-        case .overview, .settings:
+            // What the counter counts, in words: ALL snippets — Overview counts the ones with a
+            // shortcut and says so.
+            return snippets.isEmpty ? "" : "sidebar.snippets.count".loc(snippets.count)
+        case .overview, .settings, .custom, .keys:
             return ""
         }
+    }
+
+    /// The two functions on the "Layout & typos" screen, in card order.
+    static let layoutTyposModules: [ModuleKind] = [.layoutSwitch, .errorFix]
+
+    /// A custom command's dot. It always needs a key — it is a model request by definition.
+    func customModuleAttention(_ module: CustomAIModule) -> ModuleAttention {
+        ModuleAttention.resolve(
+            isEnabled: module.isEnabled,
+            hasHotKey: module.hotKey != nil,
+            needsKey: true,
+            hasKey: apiKeyStore.entry(for: apiKeyStore.currentSelection(
+                for: .customModule(module.id))) != nil)
+    }
+
+    /// The "Custom commands" row's dot: the worst of the commands (each row on the list keeps its own).
+    var commandsAttention: ModuleAttention {
+        ModuleAttention.worst(customModules.map(customModuleAttention))
     }
 
     /// Warning dot on a sidebar item.
     ///
     /// Color DISTINGUISHES states, the caption names them: relying on color alone is not
     /// allowed — not everyone can tell colors apart, and the tooltip needs text anyway.
+    /// - Parameter help: the tooltip when the dot stands for several functions and must name which.
     @ViewBuilder
-    func attentionDot(_ attention: ModuleAttention) -> some View {
+    func attentionDot(_ attention: ModuleAttention, help: String? = nil) -> some View {
         if let labelKey = attention.labelKey {
             Circle()
                 .fill(attention == .disabled ? Theme.Colors.danger : Theme.Colors.warning)
                 .frame(width: 6, height: 6)
-                .help(labelKey.loc)
+                .help(help ?? labelKey.loc)
         }
     }
 
@@ -546,89 +638,56 @@ struct OnboardingView: View {
         }
     }
 
+    /// Top inset of the sidebar list (see `closeButton`). 28, not 24: in the QA frame, which has no
+    /// title bar strip, a 24pt inset put the selected first row 3.5pt under the cross; at 28 the
+    /// row starts at 32pt, 7.5pt under it, as the guide's header line. In the live window the list
+    /// also clears the title bar strip, so the row sits lower still (~66pt, measured with
+    /// `KEYLY_LIVESHOT_CHROME`) and the cross never touches it.
+    static let sidebarTopInset: CGFloat = 28
+
+    /// Sidebar column width. 240, not 220: a row is its icon, the label and the dot with the counter,
+    /// and the Russian app launcher label with a red dot and a two-digit counter needs 233pt of
+    /// column, while the Russian "Layout & typos" with a dot did not fit 220 at all. Measured with the
+    /// 13pt system font (`NSString.size`): Russian "Layout & typos" 139.6, Russian app launcher 126.4,
+    /// “Custom commands” 116.9; dot 6, counter 20–26.4; around the label 70pt of row insets, icon
+    /// and gaps. The rest is a margin for rendering, since a cut-off label reads as breakage.
+    static let sidebarWidth: CGFloat = 240
+
+    /// Sections by task: one row per thing the person
+    /// does. No "Modules" group and no row per custom command: commands live on the "Custom commands"
+    /// screen, with its search and reordering.
     var sidebar: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 2) {
-            // No section label: it would repeat the name of the only item.
-            sidebarRow(.overview, "sidebar.overview".loc, "rectangle.grid.2x2") { EmptyView() }
+                // No group labels: each would sit over rows whose names already say it.
+                sidebarRow(.overview, "sidebar.overview".loc, "rectangle.grid.2x2") { EmptyView() }
 
-            sidebarHeader("sidebar.modules".loc)
-            Group {
-                ForEach(ModuleKind.allCases, id: \.self) { module in
-                    sidebarRow(.module(module), module.title, module.icon) {
-                        // Two DIFFERENT states — two different colors and two different captions.
-                        // Red: disabled on purpose.
-                        // Orange: enabled, but cannot work.
-                        attentionDot(moduleAttention(module))
-                    }
+                sidebarGap
+                // Two DIFFERENT states — two colors and two captions. Red: off on purpose.
+                // Yellow: on, but cannot work.
+                sidebarRow(.module(.layoutSwitch), "sidebar.layoutTypos".loc, ModuleKind.layoutSwitch.icon) {
+                    attentionDot(ModuleAttention.worst(Self.layoutTyposModules.map(moduleAttention)),
+                                 help: sidebarStateDescription(for: .module(.layoutSwitch)))
                 }
-            }
+                sidebarRow(.module(.voiceToText), ModuleKind.voiceToText.title, ModuleKind.voiceToText.icon) {
+                    attentionDot(moduleAttention(.voiceToText))
+                }
+                sidebarRow(.commands, "sidebar.commands".loc, "sparkles") {
+                    attentionDot(commandsAttention)
+                    sidebarCount(customModules.count, help: "sidebar.commands.count")
+                }
+                sidebarRow(.snippets, "sidebar.snippets".loc, "text.badge.plus") {
+                    sidebarCount(snippets.count, help: "sidebar.snippets.count")
+                }
+                sidebarRow(.module(.appLauncher), ModuleKind.appLauncher.title, ModuleKind.appLauncher.icon) {
+                    attentionDot(moduleAttention(.appLauncher))
+                    sidebarCount(appLaunchShortcuts.count, help: "overview.appsCount")
+                }
 
-            if !customModules.isEmpty {
-                // From nine modules on the group gets a counter, collapsing and search:
-                // a flat list of twenty items crowds everything else out of the sidebar,
-                // and "Snippets" and "Settings" slide below the fold.
-                if customModules.count > 8 {
-                    myModulesHeaderWithControls
-                    if myModulesExpanded, !myModulesQuery.isEmpty {
-                        Text("sidebar.myModules.found".loc(visibleCustomModules.count))
-                            .font(Theme.Typography.mono(9))
-                            .foregroundStyle(Theme.Colors.fgDim)
-                            .padding(.horizontal, 14)
-                    }
-                } else {
-                    sidebarHeader("sidebar.myModules".loc)
-                }
-                // The order is user-defined and changed by dragging: by default it is
-                // creation order, but people group modules by their own logic, not by
-                // the date they created them.
-                ForEach(Array(visibleCustomModules.enumerated()), id: \.element.id) { index, module in
-                    sidebarRow(.custom(module.id), module.name, "sparkles") {
-                        // A custom module always needs a key — it is a model request by definition.
-                        attentionDot(ModuleAttention.resolve(
-                            isEnabled: module.isEnabled,
-                            hasHotKey: module.hotKey != nil,
-                            needsKey: true,
-                            hasKey: apiKeyStore.entry(for: apiKeyStore.currentSelection(
-                                for: .customModule(module.id))) != nil))
-                    }
-                    .keylyReorderTarget(index: index,
-                                        id: module.id,
-                                        items: $customModules,
-                                        draggingId: $draggingModuleId,
-                                        onReorder: persistCustomModules)
-                    .keylyDragSource(id: module.id, draggingId: $draggingModuleId)
-                }
-            }
-
-            Button {
-                    let newModule = addCustomModule()
-                    selection = .custom(newModule.id)
-                } label: {
-                    HStack(spacing: 8) {
-                        Image(systemName: "plus").font(.system(size: 12, weight: .medium))
-                        Text("sidebar.addModule".loc).font(.system(size: 13, weight: .regular))
-                        Spacer()
-                    }
-                    // A quiet navigation action row (fgMuted), not a loud lime button —
-                    // the accent stays rare, and the button fits into the sidebar list.
-                    .foregroundStyle(Theme.Colors.fgMuted)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 6)
-                    .contentShape(Rectangle())
-                }
-            .buttonStyle(.plain)
-            .accessibilityIdentifier("keyly.sidebar.addModule")
-
-            // There are NO "SNIPPETS" and "SETTINGS" headers here: each would sit above
-            // a SINGLE item with the same name — the word read twice in a row, the user
-            // expected a group under the header that does not exist, and two column rows were wasted.
-            // By the same rule "Overview" above is not labeled either.
-            Spacer().frame(height: Theme.Space.s)
-            sidebarRow(.snippets, "sidebar.snippets".loc, "text.badge.plus") {
-                if !snippets.isEmpty { CountBadge(count: snippets.count) }
-            }
-            sidebarRow(.settings, "sidebar.settings".loc, "gearshape") { EmptyView() }
+                // Setup, apart from the everyday tasks above.
+                sidebarGap
+                sidebarRow(.keys, "sidebar.keys".loc, "key") { EmptyView() }
+                sidebarRow(.settings, "sidebar.settings".loc, "gearshape") { EmptyView() }
             }
             .padding(.horizontal, 6)
             .padding(.vertical, 4)
@@ -640,77 +699,33 @@ struct OnboardingView: View {
             Rectangle().fill(Theme.Colors.border).frame(width: 1)
         }
         .environment(\.colorScheme, .dark)
-        // Top inset for the native traffic-light buttons (top-left).
-        .safeAreaInset(edge: .top, spacing: 0) { Color.clear.frame(height: 22) }
+        // The strip above the first row, where the close cross stands (`closeButton`): with the
+        // list's 4pt padding the first row starts at 32pt in the frame (lower in the live window,
+        // under the title bar strip); the cross is centered at 16 from the window's top.
+        .safeAreaInset(edge: .top, spacing: 0) { Color.clear.frame(height: Self.sidebarTopInset) }
     }
 
-    /// "My modules" header with counter, collapsing and search.
-    var myModulesHeaderWithControls: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Button {
-                withAnimation(.easeOut(duration: 0.15)) { myModulesExpanded.toggle() }
-            } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: myModulesExpanded ? "chevron.down" : "chevron.right")
-                        .font(.system(size: 9, weight: .semibold))
-                    Text("sidebar.myModules".loc.uppercased())
-                        .font(Theme.Typography.mono(10, .semibold))
-                        .tracking(1.0)
-                    Spacer(minLength: 6)
-                    CountBadge(count: customModules.count)
-                }
-                .foregroundStyle(Theme.Colors.fgDim)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
+    /// The gap between groups of rows — instead of a group label.
+    private var sidebarGap: some View {
+        Spacer().frame(height: Theme.Space.s)
+    }
 
-            if myModulesExpanded {
-                TextField("sidebar.myModules.search".loc, text: $myModulesQuery)
-                    .textFieldStyle(.plain)
-                    .font(Theme.Typography.caption)
-                    .padding(.horizontal, 8)
-                    .frame(height: 24)
-                    .background(
-                        RoundedRectangle(cornerRadius: Theme.Radius.sm, style: .continuous)
-                            .fill(Theme.Colors.surfaceHover)
-                    )
-            }
+    /// How many items a section holds; nothing for none. `help` is a plural catalog key.
+    @ViewBuilder
+    private func sidebarCount(_ count: Int, help: String) -> some View {
+        if count > 0 {
+            CountBadge(count: count)
+                .help(help.loc(count))
         }
-        .padding(.horizontal, 14)
-        .padding(.top, Theme.Space.s)
     }
 
-    /// Which modules to show: a collapsed group shows none, search filters by name.
-    /// The list is NOT reordered — otherwise dragging would change the order among the
-    /// visible ones while a different order got saved (same class as in snippets).
-    var visibleCustomModules: [CustomAIModule] {
-        guard customModules.count > 8 else { return customModules }
-        guard myModulesExpanded else { return [] }
-        let query = myModulesQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !query.isEmpty else { return customModules }
-        return customModules.filter { $0.name.lowercased().contains(query) }
-    }
-
-    func sidebarHeader(_ text: String) -> some View {
-        // Mirror the row insets (listRowInsets leading 6 + .padding 8 = 14) so the left
-        // edge of the header lines up with the item icon. The header used to take the
-        // default header inset and ended up left of the items.
-        Text(text.uppercased())
-            .font(Theme.Typography.mono(10, .semibold))
-            .tracking(1.0)
-            .foregroundStyle(Theme.Colors.fgDim)
-            .textCase(nil)
-            .padding(.horizontal, 8)
-            .padding(.top, Theme.Space.m)
-            .padding(.bottom, 2)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .listRowInsets(EdgeInsets(top: 0, leading: 6, bottom: 0, trailing: 6))
-    }
-
+    /// One recipe for every row: the icon in an 18pt column, the label, then the dot and the
+    /// counter at the right edge — so icons and labels form two straight lines down the column.
     @ViewBuilder
     func sidebarRow<Trailing: View>(_ item: NavItem, _ title: String, _ icon: String,
                                     @ViewBuilder trailing: () -> Trailing) -> some View {
-        let isSel = selection == item
+        // Lit for the screens it stands for, not only its own: typos and a custom command have no row.
+        let isSel = selection.sidebarItem == item
         // A REAL button, not an HStack with `.onTapGesture`. A gesture is not exposed to
         // Accessibility as an action: the node has no `AXPress`, and automation clicked "into
         // the void" — the driver reported a successful press while no navigation happened.
@@ -726,23 +741,24 @@ struct OnboardingView: View {
                     .foregroundStyle(isSel ? Theme.Colors.fg : Theme.Colors.fgMuted)
                 Text(title)
                     // Weight does NOT change on selection. A semibold line is wider than a regular
-                    // one, and in the 220pt sidebar the only long name — "Typo fixing" — fit in
-                    // regular but got truncated in semibold: the item broke exactly when it was
-                    // clicked, and it looked like breakage, not like selection.
+                    // one, and in the narrow sidebar the long name got truncated in semibold: the item
+                    // broke exactly when it was clicked, and it looked like breakage, not like selection.
                     //
                     // "Where am I" is carried by three other signals, none of which touch text metrics:
                     // color (fg vs fgMuted), the `accentSoft` fill and the accent bar on the left.
                     .font(.system(size: 13))
                     .foregroundStyle(isSel ? Theme.Colors.fg : Theme.Colors.fgMuted)
                     .lineLimit(1)
-                Spacer(minLength: 6)
-                trailing()
+                // Zero, not 6: the HStack already puts 8 on each side, and 6 more cost a long label
+                // its tail (see `sidebarWidth`).
+                Spacer(minLength: 0)
+                HStack(spacing: 4) { trailing() }
             }
             .padding(.horizontal, 8)
             .padding(.vertical, 6)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.keylyPlain)
         // The system focus ring stretched across the WHOLE row as a bright olive frame and
         // stayed on "Overview" while another section was selected: frame on one item,
         // selection on another. It is invisible in offscreen renders (the window is not
@@ -754,12 +770,13 @@ struct OnboardingView: View {
         // SwiftUI collapsed these modifiers into the table cell.
         .accessibilityIdentifier("keyly.sidebar.\(item.axKey)")
         // An explicit label REPLACES all the button's content, so the warning dot
-        // ("disabled" / "enabled but cannot work") and the snippet counter never reached
+        // ("disabled" / "enabled but cannot work") and the counter never reached
         // VoiceOver. The "don't rely on color alone" rule held for the eyes and was
         // broken for the screen reader. The state goes into
         // `accessibilityValue` — the same text the tooltip shows.
         .accessibilityLabel(title)
         .accessibilityValue(sidebarStateDescription(for: item))
+        .accessibilityAddTraits(isSel ? .isSelected : [])
         .background(
             RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous)
                 .fill(isSel ? Theme.Colors.accentSoft : Color.clear)
@@ -775,9 +792,37 @@ struct OnboardingView: View {
                     .offset(x: -6)
             }
         }
-        .listRowInsets(EdgeInsets(top: 1, leading: 6, bottom: 1, trailing: 6))
-        .listRowBackground(Color.clear)
-        .listRowSeparator(.hidden)
+    }
+
+    // MARK: - Navigation requests
+
+    /// A card of the guide's "What else" step was clicked: open its section. Deferred for the same
+    /// reason as `consumeAddKeyRequest`: the same `showOnboarding` call resets `selectedModule`,
+    /// whose handler moves the window to Overview, and this must land after it.
+    func consumeOpenItemRequest() {
+        guard let item = model.openItem else { return }
+        model.openItem = nil
+        DispatchQueue.main.async { selection = item }
+    }
+
+    /// Asks the "Voice" screen to scroll to `anchor` — at once if it is open, once it appears if not.
+    func requestVoiceScroll(to anchor: String) {
+        voiceScrollTarget = anchor
+        voiceScrollSerial += 1
+    }
+
+    /// A feature's screen was opened for its key or model (`consumeAddKeyRequest`,
+    /// `consumeOpenFeatureRequest`): bring that place into view. When the screen is already open
+    /// the selection does not change, and nothing else would scroll.
+    func scrollToKeyPlace(of screen: NavItem) {
+        switch screen {
+        case .module(.voiceToText):
+            requestVoiceScroll(to: Self.voiceKeysAnchor)
+        case .module(.layoutSwitch), .module(.errorFix):
+            layoutTyposScrollRequest += 1
+        default:
+            break
+        }
     }
 
     // MARK: - Detail
@@ -795,6 +840,10 @@ struct OnboardingView: View {
             snippetsContent
         case .settings:
             settingsContent
+        case .commands:
+            commandsListScreen
+        case .keys:
+            apiKeysScreen
         }
     }
 }

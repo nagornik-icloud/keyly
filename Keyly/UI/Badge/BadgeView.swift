@@ -15,10 +15,13 @@ struct BadgeView: View {
     /// unit test checks it. Duplicating the number in the view is not allowed: it would drift.
     static let maxCharacters = BadgeText.maxCharacters
 
+    /// The look of a line. Which line gets which look is decided by `BadgeMessage` (`BadgeText`),
+    /// not at the call site.
     enum Kind: Equatable {
-        case info       // normal message
+        case info       // done: what was asked happened
         case warning    // didn't do what was asked
         case progress   // working, please wait
+        case neutral    // nothing done and nothing wrong: cancelled, nothing to act on
 
         /// The kind is encoded by SHAPE, not only by color: info and progress differed by just a
         /// pulse, and with "reduce motion" the animation is off — so the difference literally
@@ -28,6 +31,7 @@ struct BadgeView: View {
             case .info:     return "checkmark"
             case .warning:  return "exclamationmark.triangle.fill"
             case .progress: return "hourglass"
+            case .neutral:  return "minus"
             }
         }
 
@@ -35,25 +39,23 @@ struct BadgeView: View {
             switch self {
             case .info:     return Theme.Colors.success
             case .warning:  return Theme.Colors.warning
-            case .progress: return Theme.Colors.fgMuted
-            }
-        }
-
-        /// Status line above the text: answers "did it work or not" before the reason is read.
-        /// A catalog key — the title is translated along with everything else.
-        var titleKey: String {
-            switch self {
-            case .info:     return "badge.kind.done"
-            case .warning:  return "badge.kind.failed"
-            case .progress: return "badge.kind.working"
+            // Gray like "working", but drawn as a hollow ring (`StatusDot`): the pulse alone
+            // vanished on a still frame and with "Reduce motion".
+            case .progress, .neutral: return Theme.Colors.fgMuted
             }
         }
     }
 
     let text: String
     let kind: Kind
-    /// `true` in snapshot mode: `ImageRenderer` doesn't capture live animations, the spinner would
-    /// come out as a random frame — so a static symbol is drawn.
+    /// Width cap of the text, as the toast's: a long status wraps instead of stretching.
+    static let maxTextWidth: CGFloat = 380
+    /// The widest the plate gets: the capped text, the dot and the paddings of `body`. The window
+    /// is sized from this, not from a number of its own — a separate 380pt window cap had drifted
+    /// 52pt below the plate at the largest text.
+    static let maxPlateWidth: CGFloat = maxTextWidth + StatusDot.size + Theme.Space.m + 2 * Theme.Space.l
+    /// `true` in snapshot mode: `ImageRenderer` doesn't capture live animations, so the "working"
+    /// dot is drawn still instead of a random frame of its pulse.
     var snapshot: Bool = false
     /// `false` when the caller provides the shadow margin (the QA exporter adds its own padding).
     var insetForShadow: Bool = true
@@ -67,31 +69,22 @@ struct BadgeView: View {
         //
         // There is NO title anymore, and not only for quietness: "FAILED" also appeared above
         // normal outcomes like "text on clipboard" — i.e. it shouted failure where everything
-        // worked. The state is now carried by a colored dot, like the toast's.
+        // worked. The state is now carried by a colored dot, the same component as the toast's.
         HStack(alignment: .firstTextBaseline, spacing: Theme.Space.m) {
-            Circle()
-                .fill(kind.tint)
-                .frame(width: 8, height: 8)
-                .alignmentGuide(.firstTextBaseline) { $0[.bottom] - 1 }
-            Text(text)
-                .font(.system(size: 13))
-                .foregroundStyle(Theme.Colors.fg)
-                .lineLimit(2)
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: 380, alignment: .leading)
+            StatusDot(kind: kind, snapshot: snapshot)
+            // Measured AT the capped width (`CappedWidthLayout`), like the toast: under the plate's
+            // `.fixedSize()` a `frame(maxWidth:)` cut the width after the text had measured itself
+            // on one line, so a two-line badge got a one-line plate.
+            CappedWidthLayout(maxWidth: Self.maxTextWidth) {
+                Text(text)
+                    .font(.system(size: 13))
+                    .foregroundStyle(Theme.Colors.fg)
+                    .lineLimit(2)
+            }
         }
         .padding(.horizontal, Theme.Space.l)
         .padding(.vertical, Theme.Space.m)
-        .background(
-            Capsule()
-                .fill(Theme.Elevation.fill)
-                .shadow(color: .black.opacity(Theme.Elevation.pillShadowOpacity),
-                        radius: Theme.Elevation.pillShadowRadius,
-                        y: Theme.Elevation.pillShadowY)
-                .shadow(color: .black.opacity(Theme.Elevation.pillContactOpacity),
-                        radius: Theme.Elevation.pillContactRadius,
-                        y: Theme.Elevation.pillContactY)
-        )
+        .keylyPillPlate()
         .fixedSize()
         .padding(insetForShadow ? Theme.Elevation.pillShadowMargin : 0)
     }
@@ -116,6 +109,13 @@ struct BadgeView: View {
         // Align to the first line of text, not the plate center, and to the middle of the x-height,
         // not under the baseline — otherwise the indicator reads as a "dropped" punctuation mark.
         .alignmentGuide(.firstTextBaseline) { $0[.bottom] - 4 }
+    }
+}
+
+extension BadgeView {
+    /// The badge for a message: its text and the look the message carries.
+    init(_ message: BadgeMessage, snapshot: Bool = false) {
+        self.init(text: message.text, kind: message.kind, snapshot: snapshot)
     }
 }
 

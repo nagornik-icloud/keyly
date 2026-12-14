@@ -5,77 +5,138 @@ import Testing
 /// the user through, and then the product does not work and the user does not know why.
 struct WizardFlowTests {
 
-    private let all = WizardFlow.steps(localModelAvailable: true)
-    private let noModel = WizardFlow.steps(localModelAvailable: false)
-
-    @Test("Шаг модели исключается, пока фичи нет в сборке")
-    func modelStepHiddenWhenUnavailable() {
-        #expect(noModel.contains(.model) == false, "экран «скачайте модель» без возможности скачать — ложь")
-        #expect(all.contains(.model))
-        #expect(noModel.count == all.count - 1)
-    }
-
-    @Test("Порядок шагов сохраняется и начинается с приветствия")
-    func stepOrder() {
-        #expect(all == [.hello, .permissions, .model, .hotkeys, .done, .more])
-        #expect(noModel == [.hello, .permissions, .hotkeys, .done, .more])
+    @Test("Четыре шага: доступы, голос, клавиши, итог")
+    func fourSteps() {
+        #expect(WizardFlow.steps == [.access, .voice, .keys, .summary])
     }
 
     // MARK: - Permissions step lock
 
-    @Test("Шаг прав блокирует ТОЛЬКО Accessibility")
-    func permissionsBlockOnAccessibilityOnly() {
-        #expect(!WizardFlow.canAdvance(from: .permissions, accessibilityGranted: false, microphoneGranted: false))
-        #expect(!WizardFlow.canAdvance(from: .permissions, accessibilityGranted: false, microphoneGranted: true),
-                "без Accessibility не работает НИ ОДНА текстовая фича")
-        #expect(WizardFlow.canAdvance(from: .permissions, accessibilityGranted: true, microphoneGranted: false),
-                "микрофон нужен одному модулю из пяти — блокировать им визард нельзя")
-        #expect(WizardFlow.canAdvance(from: .permissions, accessibilityGranted: true, microphoneGranted: true))
+    @Test("Шаг доступов блокирует ТОЛЬКО Универсальный доступ")
+    func accessBlocksOnAccessibilityOnly() {
+        #expect(!WizardFlow.canAdvance(from: .access, accessibilityGranted: false),
+                "без Универсального доступа не работает НИ ОДНА текстовая функция")
+        #expect(WizardFlow.canAdvance(from: .access, accessibilityGranted: true))
     }
 
     @Test("Остальные шаги не блокируются правами")
     func otherStepsNeverBlock() {
-        for step in WizardStep.allCases where step != .permissions {
-            #expect(WizardFlow.canAdvance(from: step, accessibilityGranted: false, microphoneGranted: false),
+        for step in WizardStep.allCases where step != .access {
+            #expect(WizardFlow.canAdvance(from: step, accessibilityGranted: false),
                     "шаг \(step.rawValue) не должен блокироваться правами")
         }
     }
 
     // MARK: - Navigation
 
-    @Test("Переход вперёд идёт по ТЕКУЩЕМУ набору, перескакивая скрытый шаг")
-    func nextSkipsHiddenStep() {
-        #expect(WizardFlow.next(after: .permissions, in: all) == .model)
-        #expect(WizardFlow.next(after: .permissions, in: noModel) == .hotkeys,
-                "при скрытом шаге модели следующий — хоткеи")
+    @Test("Вперёд и назад по порядку, с краёв — некуда")
+    func navigation() {
+        #expect(WizardFlow.next(after: .access) == .voice)
+        #expect(WizardFlow.next(after: .voice) == .keys)
+        #expect(WizardFlow.next(after: .keys) == .summary)
+        #expect(WizardFlow.next(after: .summary) == nil)
+        #expect(WizardFlow.previous(before: .access) == nil)
+        #expect(WizardFlow.previous(before: .summary) == .keys)
     }
 
-    @Test("С последнего шага вперёд некуда, с первого — назад некуда")
-    func boundaries() {
-        #expect(WizardFlow.next(after: .more, in: all) == nil)
-        #expect(WizardFlow.previous(before: .hello, in: all) == nil)
-        #expect(WizardFlow.previous(before: .hotkeys, in: noModel) == .permissions)
+    @Test("Индикатор: «Шаг N из 4»")
+    func position() {
+        #expect(WizardFlow.position(of: .access) == (index: 1, total: 4))
+        #expect(WizardFlow.position(of: .keys) == (index: 3, total: 4))
+        #expect(WizardFlow.position(of: .summary) == (index: 4, total: 4))
     }
 
-    @Test("Шаг, которого нет в наборе, не ломает навигацию")
-    func unknownStepIsSafe() {
-        #expect(WizardFlow.next(after: .model, in: noModel) == nil)
-        #expect(WizardFlow.previous(before: .model, in: noModel) == nil)
+    // MARK: - Try-out states
+
+    private func state(ax: Bool = true, restart: Bool = false, mic: Bool = true,
+                       mode: VoiceRecognitionMode = .onDevice, model: Bool = true,
+                       keysKnown: Bool = true, errorFixKey: Bool = true,
+                       recognitionKey: Bool = false, openAI: Bool = false) -> WizardTryOutState {
+        WizardTryOutState(accessibilityGranted: ax, needsRestart: restart, microphoneGranted: mic,
+                          mode: mode, localModelUsable: model, keysKnown: keysKnown,
+                          hasErrorFixKey: errorFixKey, hasRecognitionKey: recognitionKey,
+                          recognitionKeyIsOpenAI: openAI)
     }
 
-    // MARK: - Progress indicator
-
-    @Test("Индикатор считает по ТЕКУЩЕМУ набору — иначе обещает несуществующий экран")
-    func positionUsesCurrentSteps() {
-        let withModel = WizardFlow.position(of: .hotkeys, in: all)
-        #expect(withModel == (index: 4, total: 6))
-        let without = WizardFlow.position(of: .hotkeys, in: noModel)
-        #expect(without == (index: 3, total: 5), "при скрытом шаге «4 из 5» обещало бы пятый экран")
+    @Test("Всё готово — ни одна проба не говорит о помехе")
+    func allReady() {
+        let s = state()
+        #expect(WizardFlow.sharedBlocker(s) == nil)
+        for tryOut in WizardTryOut.allCases {
+            #expect(WizardFlow.rowBlocker(tryOut, shortcutSet: true, s) == nil)
+        }
     }
 
-    @Test("Первый и последний шаг нумеруются корректно")
-    func positionBoundaries() {
-        #expect(WizardFlow.position(of: .hello, in: noModel).index == 1)
-        #expect(WizardFlow.position(of: .more, in: noModel) == (index: 5, total: 5))
+    @Test("Нет Универсального доступа — одна общая строка, а не три")
+    func noAccessibilityIsShared() {
+        #expect(WizardFlow.sharedBlocker(state(ax: false)) == .noAccessibility)
+        #expect(WizardFlow.sharedBlocker(state(ax: false, restart: true)) == .noAccessibility,
+                "доступа нет вовсе — о перезапуске говорить рано")
+        #expect(WizardFlow.sharedBlocker(state(restart: true)) == .needsRestart)
+    }
+
+    @Test("Нажатия срезаны macOS — одна общая строка про «Мониторинг ввода»")
+    func keysStrippedIsShared() {
+        var s = state()
+        s.keysStripped = true
+        #expect(WizardFlow.sharedBlocker(s) == .keysStripped)
+        s.accessibilityGranted = false
+        #expect(WizardFlow.sharedBlocker(s) == .noAccessibility, "доступа нет вовсе — сначала он")
+        s.accessibilityGranted = true
+        s.needsRestart = true
+        #expect(WizardFlow.sharedBlocker(s) == .needsRestart, "доступ ещё не подхвачен — сначала перезапуск")
+    }
+
+    @Test("Сочетание стёрто — строка о сочетании раньше всего остального")
+    func noShortcutFirst() {
+        let s = state(mic: false, model: false, errorFixKey: false)
+        for tryOut in WizardTryOut.allCases {
+            #expect(WizardFlow.rowBlocker(tryOut, shortcutSet: false, s) == .noShortcut)
+        }
+    }
+
+    @Test("Функция выключена (повтор из Настроек) — строка об этом раньше сочетания и ключа")
+    func featureOffFirst() {
+        var s = state(errorFixKey: false)
+        s.switchedOff = [.errorFix]
+        #expect(WizardFlow.rowBlocker(.errorFix, shortcutSet: false, s) == .featureOff)
+        #expect(WizardFlow.rowBlocker(.layout, shortcutSet: true, s) == nil, "выключена только своя строка")
+    }
+
+    @Test("Опечатки без ключа — строка о ключе; пока список ключей неизвестен — молчим")
+    func errorFixNeedsKey() {
+        #expect(WizardFlow.rowBlocker(.errorFix, shortcutSet: true, state(errorFixKey: false)) == .noAIKey)
+        #expect(WizardFlow.rowBlocker(.errorFix, shortcutSet: true,
+                                      state(keysKnown: false, errorFixKey: false)) == nil)
+        #expect(WizardFlow.rowBlocker(.layout, shortcutSet: true, state(errorFixKey: false)) == nil,
+                "раскладке ключ не нужен")
+    }
+
+    @Test("Голос: микрофон раньше способа")
+    func voiceMicrophoneFirst() {
+        #expect(WizardFlow.rowBlocker(.voice, shortcutSet: true, state(mic: false, model: false)) == .noMicrophone)
+        #expect(WizardFlow.rowBlocker(.voice, shortcutSet: true, state(mic: false)) == .noMicrophone)
+    }
+
+    @Test("Локальная модель: только модель, ключ не предлагается никогда")
+    func localNeedsModelOnly() {
+        #expect(WizardFlow.voiceMethodBlocker(state(mode: .onDevice, model: false)) == .localModel)
+        #expect(WizardFlow.voiceMethodBlocker(state(mode: .onDevice, model: false, recognitionKey: true)) == .localModel,
+                "ключ распознавания не делает локальный способ готовым")
+        #expect(WizardFlow.voiceMethodBlocker(state(mode: .onDevice, model: true, recognitionKey: false)) == nil)
+    }
+
+    @Test("Облако: только ключ, модель не нужна")
+    func cloudNeedsKeyOnly() {
+        #expect(WizardFlow.voiceMethodBlocker(state(mode: .cloudBatch, model: false, recognitionKey: true)) == nil)
+        #expect(WizardFlow.voiceMethodBlocker(state(mode: .cloudBatch, model: true)) == .noRecognitionKey)
+        #expect(WizardFlow.voiceMethodBlocker(state(mode: .cloudBatch, keysKnown: false)) == nil)
+    }
+
+    @Test("«Печатать на лету» — только с ключом OpenAI")
+    func liveNeedsOpenAI() {
+        #expect(WizardFlow.voiceMethodBlocker(state(mode: .cloudLive)) == .noRecognitionKey)
+        #expect(WizardFlow.voiceMethodBlocker(state(mode: .cloudLive, recognitionKey: true)) == .liveNeedsOpenAI)
+        #expect(WizardFlow.voiceMethodBlocker(state(mode: .cloudLive, recognitionKey: true, openAI: true)) == nil)
     }
 }

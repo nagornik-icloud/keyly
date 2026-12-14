@@ -1,55 +1,70 @@
 import Foundation
 
-/// Collecting cheatsheet rows: what is actually assigned right now.
+/// Collecting cheatsheet rows: what actually WORKS right now.
 ///
-/// Separate from the view because the source is four different stores, and they must be collected
-/// THE SAME WAY as the Overview shows them: two builds of one list would drift apart, and the
-/// cheatsheet would promise a shortcut that doesn't exist.
+/// Built from `HotKeyInventory`, the one list of assigned shortcuts, and not from the stores
+/// directly. The cheatsheet used to collect its own copy, and the two drifted: the copy checked
+/// the switches of built-in modules but forgot the app launcher's, so with the launcher off the
+/// cheatsheet kept promising app shortcuts that did nothing. The inventory already knows which
+/// entries are live (`isActive`); the cheatsheet answers "what works now", so it shows only those.
 @MainActor
 enum CheatsheetRows {
 
-    static func build() -> [CheatsheetView.Row] {
-        var rows: [CheatsheetView.Row] = []
+    static func build() -> [CheatsheetView.Section] {
+        sections(from: HotKeyInventory.build().filter(\.isActive))
+    }
 
-        func add(_ key: String, _ titleKey: String) {
-            guard let data = UserDefaults.standard.data(forKey: key),
-                  let combo = try? JSONDecoder().decode(KeyCombo.self, from: data) else { return }
-            rows.append(.init(combo: combo.description, title: titleKey.loc))
+    /// The sections of the sidebar, in its order and under its names (sections by task):
+    /// the same shortcuts must not be laid out two ways. In one flat list "Claude" on F4 could be an
+    /// app or a custom command — nothing told them apart. Empty groups are left out.
+    static func sections(from entries: [HotKeyInventory.Entry]) -> [CheatsheetView.Section] {
+        SectionKind.allCases.compactMap { group in
+            let rows = entries
+                .filter { SectionKind(source: $0.source) == group }
+                .map { CheatsheetView.Row(combo: $0.combo.description, title: $0.title, icon: icon(for: $0.source)) }
+            return rows.isEmpty ? nil : CheatsheetView.Section(titleKey: group.titleKey, rows: rows)
         }
+    }
 
-        // Built-in modules — only ENABLED ones: a disabled module doesn't react to its hotkey,
-        // and promising it in the cheatsheet would be a lie.
-        if UserDefaults.standard.object(forKey: SettingsKeys.layoutEnabled) as? Bool ?? true {
-            add(SettingsKeys.layoutHotKey, "module.layoutSwitch.title")
-        }
-        if UserDefaults.standard.object(forKey: SettingsKeys.errorFixEnabled) as? Bool ?? true {
-            add(SettingsKeys.errorFixHotKey, "module.errorFix.title")
-        }
-        if UserDefaults.standard.object(forKey: SettingsKeys.voiceEnabled) as? Bool ?? true {
-            add(SettingsKeys.voiceHotKey, "module.voiceToText.title")
-        }
-        add(SettingsKeys.undoHotKey, "menu.undo")
-        add(SettingsKeys.snippetPaletteHotKey, "cheatsheet.palette")
-        // The cheatsheet didn't list its OWN shortcut: the window answering "what have I assigned"
-        // was silent about exactly the combination that opened it. It is also the only place
-        // where ⌥⌘/ is shown to the user at all.
-        add(SettingsKeys.cheatsheetHotKey, "settings.globalHotkeys.cheatsheet")
+    private enum SectionKind: CaseIterable {
+        case layoutTypos, voice, custom, snippets, apps, global
 
-        for module in CustomModuleStore.load() where module.isEnabled {
-            if let combo = module.hotKey {
-                rows.append(.init(combo: combo.description, title: module.name))
+        init(source: HotKeyInventory.Source) {
+            switch source {
+            case .module(.layoutSwitch), .module(.errorFix): self = .layoutTypos
+            case .module(.voiceToText):               self = .voice
+            case .customModule:                       self = .custom
+            case .app:                                self = .apps
+            case .snippet:                            self = .snippets
+            case .undo, .snippetPalette, .cheatsheet: self = .global
             }
         }
-        for shortcut in AppLauncherStore.shared.shortcuts {
-            if let combo = shortcut.keyCombo {
-                rows.append(.init(combo: combo.description, title: shortcut.displayName))
+
+        var titleKey: String {
+            switch self {
+            case .layoutTypos: return "sidebar.layoutTypos"
+            case .voice:       return "module.voiceToText.title"
+            case .custom:      return "sidebar.commands"
+            case .snippets:    return "sidebar.snippets"
+            case .apps:        return "module.appLauncher.title"
+            case .global:      return "overview.section.global"
             }
         }
-        for snippet in SnippetStore.load() where snippet.isEnabled {
-            if let combo = snippet.hotKey {
-                rows.append(.init(combo: combo.description, title: snippet.displayTitle.loc))
-            }
+    }
+
+    /// The icons of the matching sidebar and "Overview" rows. Built-in modules take theirs from
+    /// `ModuleKind`; the rest repeat the names the window draws, which keeps no shared table of them.
+    private static func icon(for source: HotKeyInventory.Source) -> String {
+        switch source {
+        case .module(.layoutSwitch): return ModuleKind.layoutSwitch.icon
+        case .module(.errorFix):     return ModuleKind.errorFix.icon
+        case .module(.voiceToText):  return ModuleKind.voiceToText.icon
+        case .customModule:          return "sparkles"
+        case .app:                   return "app.badge"
+        case .snippet:               return "text.badge.plus"
+        case .undo:                  return "arrow.uturn.backward"
+        case .snippetPalette:        return "square.grid.2x2"
+        case .cheatsheet:            return "questionmark.circle"
         }
-        return rows
     }
 }

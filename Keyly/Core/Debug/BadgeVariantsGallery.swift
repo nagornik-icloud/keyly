@@ -46,7 +46,7 @@ struct BadgeVariantPreview: View {
         switch kind {
         case .warning:  return Theme.Colors.warning
         case .info:     return Theme.Colors.accent
-        case .progress: return Theme.Colors.fgMuted
+        case .progress, .neutral: return Theme.Colors.fgMuted
         }
     }
 
@@ -55,6 +55,7 @@ struct BadgeVariantPreview: View {
         case .warning:  return "exclamationmark.triangle.fill"
         case .info:     return "checkmark.circle.fill"
         case .progress: return "hourglass"
+        case .neutral:  return "minus"
         }
     }
 
@@ -117,6 +118,7 @@ struct BadgeVariantPreview: View {
         case .warning:  return "не вышло"
         case .info:     return "готово"
         case .progress: return "работаю"
+        case .neutral:  return "отменено"
         }
     }
 

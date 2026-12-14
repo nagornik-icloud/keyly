@@ -8,6 +8,11 @@ final class InputMonitor {
     enum EventKind {
         case selection
         case character
+        /// Enter or Tab without modifiers. It ends a word for snippet triggers ("after a
+        /// separator" promises space, Tab and Enter), but it is NOT typed text: layout switching,
+        /// the typed-text echo and "last relevant event" never see it, exactly as before it was
+        /// recorded at all.
+        case separator
     }
 
     struct RecordedEvent {
@@ -49,8 +54,12 @@ final class InputMonitor {
         }
 
         let kind: EventKind?
+        var characters = event.charactersIgnoringModifiers
         if isSelection(keyCode: keyCode, modifiers: mods) {
             kind = .selection
+        } else if let separator = separatorCharacter(keyCode: keyCode, modifiers: mods) {
+            kind = .separator
+            characters = separator
         } else if isCharacter(event: event, modifiers: mods) {
             kind = .character
         } else {
@@ -63,7 +72,7 @@ final class InputMonitor {
                                    timestamp: Date(),
                                    keyCode: keyCode,
                                    modifiers: mods,
-                                   characters: event.charactersIgnoringModifiers)
+                                   characters: characters)
         queue.sync {
             events.append(record)
             if events.count > maxEvents {
@@ -78,18 +87,22 @@ final class InputMonitor {
         }
     }
 
+    /// Separators are skipped: layout switching decides by the last letter or selection, as it did
+    /// while Enter and Tab were not recorded at all.
     func lastRelevantEvent(before reference: Date) -> RecordedEvent? {
-        queue.sync { events.last(where: { $0.timestamp <= reference }) }
+        queue.sync { events.last(where: { $0.kind != .separator && $0.timestamp <= reference }) }
     }
 
     func lastRelevantEvent() -> RecordedEvent? {
-        queue.sync { events.last }
+        queue.sync { events.last(where: { $0.kind != .separator }) }
     }
 
+    /// The typed tail for snippet triggers: characters AND separators (Enter, Tab), in order —
+    /// "after a separator" fires on the separator that ends the trigger word.
     func lastNTypedCharacters(count: Int) -> String {
         queue.sync {
             events
-                .filter { $0.kind == .character }
+                .filter { $0.kind == .character || $0.kind == .separator }
                 .suffix(count)
                 .compactMap { $0.characters }
                 .joined()
@@ -168,6 +181,18 @@ final class InputMonitor {
             return true
         }
         return false
+    }
+
+    /// Enter (main and keypad) as "\r", Tab as "\t" — the snippet separators. Only bare keys:
+    /// Shift+Enter is a line break in chats and Shift+Tab goes back, and the separator is given
+    /// back as a bare key after the insertion.
+    private func separatorCharacter(keyCode: UInt16, modifiers: NSEvent.ModifierFlags) -> String? {
+        guard modifiers.isEmpty else { return nil }
+        switch Int(keyCode) {
+        case kVK_Return, kVK_ANSI_KeypadEnter: return "\r"
+        case kVK_Tab:                          return "\t"
+        default:                               return nil
+        }
     }
 
     private func isCharacter(event: NSEvent, modifiers: NSEvent.ModifierFlags) -> Bool {

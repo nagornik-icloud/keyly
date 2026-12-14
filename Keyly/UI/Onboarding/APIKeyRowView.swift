@@ -1,25 +1,28 @@
 import SwiftUI
 
 /// One saved API key entry — a COMPACT ROW (not a heavy card with 40 dots):
-/// `[health label] name · key tail · [Select / Active] · [⋯ menu]`. All features are kept
-/// (name, multiple keys, check, choosing the active one, deletion) — but presented as a clean row.
+/// `name · key tail · [health label] · [⋯ menu]`, and under it where the key is used — or, used
+/// nowhere, where it can be picked — each name a link to that screen.
+///
+/// There is no "Use for…" menu: a key is picked on each feature's own screen,
+/// and this list only adds keys. The "In use" mark went with the menu — the line
+/// under the key says where, which the mark never did.
 /// Single source of truth for the real screen (`apiKeyRow` delegates here) and the QA gallery.
 ///
 /// `snapshot=true` is a static render for `ImageRenderer` (it doesn't capture live TextField/Menu):
-/// the name is drawn as `Text`, the menu as a bare icon.
+/// the name is drawn as `Text`, the menu as a bare icon, links as text.
 struct APIKeyRowView: View {
     @Binding var name: String
     @Binding var keyValue: String
     let validation: ValidationState
     /// The row's key — needed to get the time of the last check.
     var keyId: UUID = UUID()
-    let isSelected: Bool
     var snapshot: Bool = false
     var onValidate: () -> Void = {}
     var onDelete: () -> Void = {}
-    var onSelect: () -> Void = {}
-    /// Assign the key to ONE module.
-    var onSelectFor: (APIKeyContext) -> Void = { _ in }
+    /// Features whose picked model this key can't use. "Wrong model" alone didn't say WHICH
+    /// module to open when the key works for one module and not for another.
+    var badModelIn: [String] = []
     /// Open the module screen where the model is chosen. Needed exactly for the "wrong model"
     /// status: the error text sends the user there, while the only button nearby was called
     /// "Select" and assigned the key to a module — i.e. didn't do what was promised.
@@ -29,13 +32,15 @@ struct APIKeyRowView: View {
     /// in every module referring to it.
     var onRotate: () -> Void = {}
     /// Who uses the key. An empty list means the key is set up but assigned nowhere: that is
-    /// useful to know too, so the row doesn't stay silent but says "not used".
+    /// useful to know too, so the row doesn't stay silent but says where it can be picked.
     var usedIn: [String] = []
     /// Open the consumer's screen by its index in `usedIn`.
     var onOpenConsumer: ((Int) -> Void)?
-
-    /// How many consumer names are shown in full; the rest as an "and N more" counter.
-    private static let visibleConsumers = 2
+    /// Used nowhere: the screens where the key can be picked. Empty as well — the row just says
+    /// "not used".
+    var pickPlaces: [String] = []
+    /// Open a screen from `pickPlaces` by its index.
+    var onOpenPickPlace: ((Int) -> Void)?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -63,9 +68,17 @@ struct APIKeyRowView: View {
                 // The "wrong model" reason is fixed on the module screen — that's where we lead.
                 // Previously the only button nearby was "Select", which assigns the key to a
                 // module: the user pressed it and fixed nothing.
+                if why == .badModel, !badModelIn.isEmpty {
+                    Text("keys.status.badModel.where".loc(badModelIn.joined(separator: ", ")))
+                        .font(Theme.Typography.caption)
+                        .foregroundStyle(Theme.Colors.danger)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .multilineTextAlignment(.leading)
+                }
                 if why == .badModel, let onOpenModuleForModel {
                     Button("keys.status.badModel.action".loc, action: onOpenModuleForModel)
                         .buttonStyle(.link)
+                        .keylyFocusRing(RoundedRectangle(cornerRadius: Theme.Radius.sm, style: .continuous))
                         .font(Theme.Typography.caption)
                 }
             }
@@ -76,141 +89,74 @@ struct APIKeyRowView: View {
     }
 
     private var row: some View {
-        HStack(spacing: Theme.Space.m) {
-            // The status is a MONO LABEL, not a colored dot. Four colored dots in one window were
-            // the only rainbow in a monochrome system, and a red dot on a merely UNCHECKED key read
-            // as "everything is broken". Color remains only for errors — the only state that needs
-            // attention; the others are distinguishable by word without color.
-            // COLUMN width, not text width. There used to be a `fixedSize` here, and the cell
-            // stretched to its line: "ok · 2 min ago" and "checking…" had different widths, so in a
-            // list of two keys the names, tails and consumers started at different verticals — a
-            // table without a single axis.
-            Text(statusWithAge)
-                .font(Theme.Typography.mono(10))
-                .foregroundStyle(statusColor)
-                .lineLimit(1)
-                .truncationMode(.tail)
-                .frame(width: 116, alignment: .leading)
-                .help(statusText)
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: Theme.Space.m) {
+                // The NAME comes first. The row used to open with the health label, so a list of keys
+                // read "ok · 2 days ago, ok · 2 days ago…" and the eye had to skip a 116pt column to
+                // find which key is which. The name is what people look for. Wider than the
+                // old 150pt now that the "Use for…" column is gone; still too long — whole on hover.
+                nameField
+                    .frame(maxWidth: 260, alignment: .leading)
+                    .help(name)
 
-            nameField
-                .frame(width: 150, alignment: .leading)
-
-            // Key tail — recognizable (••••a1b2), not 40 meaningless dots.
-            VStack(alignment: .leading, spacing: 1) {
+                // Key tail — recognizable (••••a1b2), not 40 meaningless dots.
                 Text(maskedTail)
                     .font(Theme.Typography.mono(11))
                     .foregroundStyle(Theme.Colors.fgDim)
                     .lineLimit(1)
-                if usedIn.isEmpty {
-                    Text("keys.row.unused".loc)
-                        .font(Theme.Typography.mono(9))
-                        .foregroundStyle(Theme.Colors.fgDim)
-                        .help("keys.row.unused.help".loc)
-                } else {
-                    // Each consumer is a LINK to its screen. The list said what would break when the
-                    // key was deleted, but there was no way to get from it to the module: the user
-                    // read the names and went looking for them in the sidebar by hand.
-                    // Show A FEW names in full and the rest as a number.
-                    //
-                    // Two earlier attempts were worse: tail truncation turned "Translate to Russian"
-                    // and "Translate to English" into two indistinguishable "Translate to…", and
-                    // middle truncation into "Trans…ssian · Trans…glish", i.e. a cipher that has to be
-                    // decoded. The line answers "where is this key used" — so the names in it must be
-                    // readable, not squeezed in at any cost.
-                    HStack(spacing: 4) {
-                        ForEach(Array(usedIn.prefix(Self.visibleConsumers).enumerated()),
-                                id: \.offset) { index, name in
-                            if index > 0 {
-                                Text("·").font(Theme.Typography.mono(9))
-                                    .foregroundStyle(Theme.Colors.fgDim)
-                            }
-                            Button(name) { onOpenConsumer?(index) }
-                                .buttonStyle(.plain)
-                                .font(Theme.Typography.mono(9))
-                                .foregroundStyle(Theme.Colors.accent)
-                                .help("keys.row.openConsumer".loc(name))
-                        }
-                        if usedIn.count > Self.visibleConsumers {
-                            Text("keys.row.moreConsumers".loc(usedIn.count - Self.visibleConsumers))
-                                .font(Theme.Typography.mono(9))
-                                .foregroundStyle(Theme.Colors.fgDim)
-                                .help(usedIn.joined(separator: ", "))
-                        }
-                    }
-                    .lineLimit(1)
-                    .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-
-            Spacer(minLength: Theme.Space.s)
-
-            // "Active" is a quiet status, NOT a button. An inactive key gets a "Select" button.
-            // No checkmark: the word and the checkmark carried the SAME signal twice, and the mono
-            // health label is already on the left — three marks for one thing.
-            //
-            // THE EMPHASIS IS INVERTED. It used to be the other way round: "Active" in gray
-            // 138/255, and "Select" on an UNUSED key in white 237. Scanning the list, the eye found
-            // inactive keys first, while the user's question is exactly the opposite: "which one
-            // is working now".
-            //
-            // The status gets weight and the accent dot, the action gets a quiet look. "Active"
-            // still doesn't become a button: it has neither a frame nor a fill.
-            if isSelected {
-                HStack(spacing: 5) {
-                    Circle()
-                        .fill(Theme.Colors.success)
-                        .frame(width: 6, height: 6)
-                    Text("key.active".loc)
-                        .font(Theme.Typography.caption)
-                        .foregroundStyle(Theme.Colors.fg)
-                }
-            } else {
-                // A menu, not a single button. "Select" with one press reassigned the key to BOTH
-                // typos and voice at once — i.e. took it away from the two modules listed one line
-                // above, and the user found out when the second module stopped working.
-                if snapshot {
-                    // `ImageRenderer` doesn't capture a live menu — draw its look as text.
-                    // Otherwise the "no key selected" state arrives in the gallery as a yellow
-                    // placeholder, and a surface nobody has actually seen gets judged.
-                    HStack(spacing: 4) {
-                        Text("key.select".loc)
-                        Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold))
-                    }
-                    .font(Theme.Typography.caption)
-                    // Quieter than the status: the action is always available, while which key is
-                    // working is information people look for.
-                    .foregroundStyle(Theme.Colors.fgMuted)
-                    .padding(.horizontal, Theme.Space.m)
-                    .padding(.vertical, 5)
-                    .background(
-                        RoundedRectangle(cornerRadius: Theme.Radius.sm, style: .continuous)
-                            .fill(Theme.Colors.surfaceHover)
-                            .overlay(RoundedRectangle(cornerRadius: Theme.Radius.sm, style: .continuous)
-                                .stroke(Theme.Colors.border, lineWidth: 1))
-                    )
-                } else {
-                    Menu("key.select".loc) {
-                        Button("key.select.errorFix".loc) { onSelectFor(.errorFix) }
-                        Button("key.select.voice".loc) { onSelectFor(.voiceToText) }
-                        Divider()
-                        Button("key.select.both".loc) { onSelect() }
-                    }
-                    .menuStyle(.borderlessButton)
                     .fixedSize()
-                }
-            }
 
-            keyMenu
+                Spacer(minLength: Theme.Space.s)
+
+                // The health label is a quiet MONO word on the right, not a colored dot: four colored
+                // dots in one window were the only rainbow in a monochrome system, and a red dot on a
+                // merely UNCHECKED key read as "everything is broken". Color remains only for errors.
+                // A fixed column, so in a list of keys "ok · 2 min ago" and "checking…" end on one axis.
+                Text(statusWithAge)
+                    .font(Theme.Typography.mono(10))
+                    .foregroundStyle(statusColor)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .frame(width: 116, alignment: .trailing)
+                    .help(statusText)
+
+                keyMenu
+            }
+            usageLine
         }
         .padding(.horizontal, Theme.Space.m)
         .padding(.vertical, Theme.Space.s)
         .background(Theme.Colors.surface,
                     in: RoundedRectangle(cornerRadius: Theme.Radius.md, style: .continuous))
+        // ONE border for every row: where the key is used is said by the line under it, not by a
+        // brighter border, a dot and a word on top of it.
         .overlay(
             RoundedRectangle(cornerRadius: Theme.Radius.md, style: .continuous)
-                .stroke(isSelected ? Theme.Colors.accent.opacity(0.4) : Theme.Colors.border, lineWidth: 1)
+                .stroke(Theme.Colors.border, lineWidth: 1)
         )
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("keyly.keys.row.\(keyId.uuidString)")
+    }
+
+    /// "Used in: A · B" — each name opens the screen where this key is picked. Used nowhere:
+    /// "not used anywhere — pick it on: …" with links to those screens. Names are not truncated:
+    /// tail truncation once turned "Translate to Russian" and "Translate to English" into two
+    /// indistinguishable "Translate to…"; the line wraps instead.
+    @ViewBuilder private var usageLine: some View {
+        if !usedIn.isEmpty {
+            APIKeyLinksLine(prefix: "keys.row.usedIn".loc, names: usedIn, tone: .used, snapshot: snapshot,
+                            identifier: "keyly.keys.row.\(keyId.uuidString).usedIn",
+                            open: onOpenConsumer)
+        } else if !pickPlaces.isEmpty {
+            APIKeyLinksLine(prefix: "keys.row.unusedPick".loc, names: pickPlaces, tone: .unused, snapshot: snapshot,
+                            identifier: "keyly.keys.row.\(keyId.uuidString).pick",
+                            open: onOpenPickPlace)
+        } else {
+            Text("keys.row.unused".loc)
+                .font(Theme.Typography.caption)
+                .foregroundStyle(Theme.Colors.fgDim)
+                .help("keys.row.unused.help".loc)
+        }
     }
 
     @ViewBuilder private var nameField: some View {
@@ -221,7 +167,7 @@ struct APIKeyRowView: View {
                 .lineLimit(1)
                 .truncationMode(.tail)
         } else {
-            TextField("keys.row.name".loc, text: $name)
+            TextField(keylyPlaceholder: "keys.row.name".loc, text: $name)
                 .textFieldStyle(.plain)
                 .font(Theme.Typography.bodyEmphasis)
                 .foregroundStyle(Theme.Colors.fg)
@@ -236,6 +182,10 @@ struct APIKeyRowView: View {
             .foregroundStyle(Theme.Colors.fgMuted)
             .frame(width: 26, height: 26)
             .contentShape(Rectangle())
+            // On the label too: a menu button takes its AX title from the label, and a name set
+            // only on the menu reached it on some screens and read "More" on others
+            // (`KeylyHotKeyField.fieldWithMenu`).
+            .accessibilityLabel("keys.row.menu.a11y".loc(name))
         if snapshot {
             glyph
         } else {
@@ -300,6 +250,70 @@ struct APIKeyRowView: View {
         case .checking: return "key.status.checking.full".loc
         case .success:  return "key.status.ok.full".loc
         case .failure(let why):  return why.full
+        }
+    }
+}
+
+/// "Prefix: A · B · C", where each name opens a screen; wraps when the width runs out. Shared by the
+/// key row and the "key added" note, so both lead to screens the same way.
+struct APIKeyLinksLine: View {
+    /// "Used in" and "used nowhere — pick it on" were drawn alike, and at a glance a key picked
+    /// nowhere read as working in three features: the mark and the tone of
+    /// the names tell the two apart before the words are read.
+    enum Tone { case plain, used, unused }
+
+    let prefix: String
+    let names: [String]
+    var tone: Tone = .plain
+    var snapshot: Bool = false
+    /// Base accessibility identifier; each link gets `.<index>`.
+    let identifier: String
+    var open: ((Int) -> Void)?
+
+    var body: some View {
+        KeylyFlowLayout(spacing: 4) {
+            HStack(spacing: 4) {
+                switch tone {
+                case .used:
+                    Image(systemName: "checkmark.circle.fill")
+                        .foregroundStyle(Theme.Colors.success)
+                        .accessibilityHidden(true)
+                case .unused:
+                    Image(systemName: "circle.dashed")
+                        .foregroundStyle(Theme.Colors.fgDim)
+                        .accessibilityHidden(true)
+                case .plain:
+                    EmptyView()
+                }
+                Text(prefix)
+                    .foregroundStyle(Theme.Colors.fgDim)
+            }
+            ForEach(Array(names.enumerated()), id: \.offset) { index, name in
+                HStack(spacing: 4) {
+                    link(name, index: index)
+                    if index < names.count - 1 {
+                        Text("·").foregroundStyle(Theme.Colors.fgDim)
+                    }
+                }
+            }
+        }
+        .font(Theme.Typography.caption)
+    }
+
+    @ViewBuilder private func link(_ name: String, index: Int) -> some View {
+        // Muted, not the accent: a caption brighter than the key it belongs to outranked the row.
+        // The underline and the hand pointer say it opens a screen.
+        // A place it COULD be picked is dimmer than a place it IS used.
+        let label = Text(name).underline()
+            .foregroundStyle(tone == .unused ? Theme.Colors.fgDim : Theme.Colors.fgMuted)
+        if snapshot {
+            label
+        } else {
+            Button { open?(index) } label: { label }
+                .buttonStyle(.keylyPlain)
+                .pointerStyle(.link)
+                .help("keys.row.openConsumer".loc(name))
+                .accessibilityIdentifier("\(identifier).\(index)")
         }
     }
 }

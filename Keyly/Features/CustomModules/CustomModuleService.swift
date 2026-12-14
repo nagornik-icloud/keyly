@@ -7,8 +7,11 @@ final class CustomModuleRunner {
     weak var statusAnimator: MenuBarAnimating?
     weak var errorPresenter: ErrorToastPresenting?
     weak var badgePresenter: BadgePresenting?
-    /// Floating popup for the "Show" output: the result touches neither the field nor the clipboard.
-    weak var toastPresenter: VoiceErrorToastPresenting?
+    /// Panel for the "Show" output: the result touches neither the field nor the clipboard until
+    /// the user picks "Insert" or "Copy" there.
+    weak var resultPanelPresenter: ResultPanelPresenting?
+    /// "Needs an API key" refusal with a way to add one.
+    weak var missingKeyPresenter: MissingKeyPresenting?
 
     private init() {}
 
@@ -17,6 +20,13 @@ final class CustomModuleRunner {
         // One text operation at a time — see the explanation in ErrorFixService.run().
         guard let token = OperationGate.begin(.module) else { return }
         defer { token.release() }
+        // An empty instruction is a task of nothing: the model would get bare text, answer
+        // something, and the request would be paid for. Said BEFORE touching the field.
+        guard module.hasInstruction else {
+            Log.warn(.modules, "CustomModule[\(module.name)]: инструкция пуста — запрос не отправляем")
+            badgePresenter?.showBadge(BadgeText.emptyInstruction)
+            return
+        }
         // Field checks: the "only in a text field" flag used to exist in the UI but was ignored
         // at runtime, so a module could fire Cmd+A on the desktop or in Finder.
         // Sources that read from the field (select-all/copy) need the caret probe. The
@@ -28,7 +38,7 @@ final class CustomModuleRunner {
             // clipboard/LLM. This check is unconditional.
             guard !caret.blocksTextExtraction else {
                 Log.warn(.modules, "CustomModule[\(module.name)]: secure-поле (пароль) — извлечение текста заблокировано")
-                badgePresenter?.showBadge(BadgeText.secureField, kind: .warning, caretRect: caret.caretRect)
+                badgePresenter?.showBadge(BadgeText.secureField, caretRect: caret.caretRect)
                 return
             }
             // The "only in a text field" toggle is gone: users shouldn't have to know about
@@ -42,9 +52,24 @@ final class CustomModuleRunner {
             // `onlyInTextField`: that one is a user option, this one is a property of the source.
             if module.textSource == .selected, caret.isDefinitelyNotField {
                 Log.warn(.modules, "CustomModule[\(module.name)]: источник «выделенное», поля нет — запрос не отправляем")
-                badgePresenter?.showBadge(BadgeText.nothingToProcess, kind: .warning, caretRect: caret.caretRect)
+                badgePresenter?.showBadge(BadgeText.nothingToProcess, caretRect: caret.caretRect)
                 return
             }
+        }
+
+        // No key — refuse BEFORE copying anything, the same order as typo correction: selecting
+        // and copying someone's text only to say there is nothing to process it with reads as a
+        // breakage, not as a module that is not set up yet.
+        // Right after launch the Keychain may not have answered: "not read" is not "no key".
+        guard await APIKeyStore.shared.keysReady() else {
+            Log.warn(.modules, "CustomModule[\(module.name)]: связка ключей ещё читается — запрос не начат")
+            badgePresenter?.showBadge(BadgeText.keysLoading)
+            return
+        }
+        guard hasKey(module) else {
+            Log.warn(.modules, "CustomModule[\(module.name)]: ключа нет — запрос не начат")
+            presentMissingKey(module)
+            return
         }
 
         let focusedApp = NSWorkspace.shared.frontmostApplication
@@ -73,7 +98,7 @@ final class CustomModuleRunner {
             Log.error(.modules, "CustomModule[\(module.name)]: не удалось получить текст")
             // Cancelled by Esc or stopped at a password field — the user knows why; no badge.
             if !OperationGate.cancelledNow(), !CaretProbe.isSecureNow() {
-                badgePresenter?.showBadge(BadgeText.nothingToProcess, kind: .warning)
+                badgePresenter?.showBadge(BadgeText.nothingToProcess)
             }
             return
         }
@@ -100,7 +125,8 @@ final class CustomModuleRunner {
                                                       element: focusedElement, app: focusedApp,
                                                       wrote: { changeCountAfterOurWrite = $0 })
         } catch APIKeyError.missingKey {
-            APIKeyStore.shared.presentMissingKeyAlert()
+            // The key was deleted while the request was being prepared.
+            presentMissingKey(module)
         } catch {
             Log.error(.modules, "CustomModule[\(module.name)]: ошибка: \(LogSanitizer.sanitize(error.localizedDescription))")
             presentError(error, moduleId: module.id, moduleName: module.name)
@@ -124,15 +150,23 @@ final class CustomModuleRunner {
         }
     }
 
+    private func hasKey(_ module: CustomAIModule) -> Bool {
+        let store = APIKeyStore.shared
+        return store.entry(for: store.currentSelection(for: .customModule(module.id))) != nil
+    }
+
+    private func presentMissingKey(_ module: CustomAIModule) {
+        missingKeyPresenter?.presentMissingKey(for: .customModule(module.id), feature: "«\(module.name)»")
+    }
+
     private func presentError(_ error: Error, moduleId: UUID, moduleName: String) {
         let store = APIKeyStore.shared
         let selection = store.currentSelection(for: .customModule(moduleId))
-        let detail = LLMErrorPresenter.userMessage(
-            for: error,
-            provider: selection.provider,
-            model: store.model(for: .customModule(moduleId))
-        )
-        errorPresenter?.showErrorToast(message: "«\(moduleName)»: \(detail)")
+        let failure = LLMFailure.classify(error, provider: selection.provider)
+        let detail = LLMErrorPresenter.message(for: failure, provider: selection.provider,
+                                               model: store.model(for: .customModule(moduleId)))
+        errorPresenter?.showErrorToast(message: "«\(moduleName)»: \(detail)",
+                                       fix: FixRoute.place(for: failure, context: .customModule(moduleId)))
     }
 
     private func captureFocusedElement() -> AXUIElement? {
@@ -209,40 +243,90 @@ final class CustomModuleRunner {
                              wrote: (Int) -> Void) async -> Bool {
         switch module.output {
         case .panel:
-            toastPresenter?.showVoiceInfoToast(message: text)
+            // Caret probed NOW, not at the start: seconds have passed, and the panel belongs next
+            // to where the user is looking. No caret (clipboard source, no field) → screen centre.
+            let caretRect = CaretProbe.resolve(context: "module.panel").caretRect
+            let actions = ResultPanelActions(
+                insert: { [weak self] in
+                    Task { @MainActor in
+                        await self?.insertShownResult(text, module: module, original: original,
+                                                      element: element, app: app)
+                    }
+                },
+                copy: { [weak self] in
+                    ClipboardManager.write(text)
+                    self?.badgePresenter?.showBadge(BadgeText.resultCopied)
+                })
+            resultPanelPresenter?.showResultPanel(title: module.name, text: text,
+                                                  caretRect: caretRect, actions: actions)
             return false
 
         case .copy:
             ClipboardManager.write(text)
-            badgePresenter?.showBadge(BadgeText.resultCopied, kind: .info)
+            badgePresenter?.showBadge(BadgeText.resultCopied)
             return true
 
         case .insert:
-            // The LLM request takes seconds — focus may have moved to a password field. The
-            // model's answer must not be pasted there: it would corrupt the password being typed
-            // (and end up in the password manager as its value).
-            guard !CaretProbe.isSecureNow() else {
-                Log.warn(.modules, "CustomModule[\(module.name)]: secure-контекст — авто-вставка отменена, результат в буфере")
-                ClipboardManager.write(text)
-                badgePresenter?.showBadge(BadgeText.resultBuffered, kind: .warning)
-                return true
-            }
-            // No field — nowhere to paste. The result stays on the clipboard, and we SAY so:
-            // silently switching the destination means losing the result.
-            guard CaretProbe.resolve(context: "module.insert").isEditable else {
-                Log.info(.modules, "CustomModule[\(module.name)]: поля нет — результат в буфере")
-                ClipboardManager.write(text)
-                badgePresenter?.showBadge(BadgeText.resultBuffered, kind: .warning)
-                return true
-            }
-            ClipboardManager.write(text, transient: true)   // restored right after the paste
-            wrote(NSPasteboard.general.changeCount)
-            await TextInjector.sendKey(CGKeyCode(kVK_ANSI_V), flags: .maskCommand, source: .hidSystem)
-            LastActionStore.shared.record(before: original, after: text, element: element, app: app)
-            // Let the target app read the paste before the clipboard is restored under it.
-            try? await Task.sleep(nanoseconds: 600_000_000)
-            return false
+            return await pasteIntoField(text, module: module, original: original,
+                                        element: element, app: app, wrote: wrote)
         }
+    }
+
+    /// "Insert" pressed on the result panel. A separate operation: the module's run ended when
+    /// the panel opened, its lock is released and its clipboard restored — so this one takes its
+    /// own lock and its own clipboard snapshot.
+    private func insertShownResult(_ text: String, module: CustomAIModule, original: String,
+                                   element: AXUIElement?, app: NSRunningApplication?) async {
+        guard let token = OperationGate.begin(.module) else { return }
+        defer { token.release() }
+        // The panel held the keyboard: return it to the field the text came from, otherwise Cmd+V
+        // goes nowhere. Activation is asynchronous, hence the pause before the AX focus.
+        app?.activate()
+        try? await Task.sleep(nanoseconds: 140_000_000)
+        if let element {
+            AXUIElementSetAttributeValue(element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+        }
+        let snapshot = ClipboardManager.snapshot()
+        var resultLeftInClipboard = false
+        var changeCountAfterOurWrite: Int?
+        defer {
+            let foreignWrite = changeCountAfterOurWrite.map { $0 != NSPasteboard.general.changeCount } ?? false
+            if !resultLeftInClipboard, !foreignWrite { ClipboardManager.restore(snapshot) }
+        }
+        resultLeftInClipboard = await pasteIntoField(text, module: module, original: original,
+                                                     element: element, app: app,
+                                                     wrote: { changeCountAfterOurWrite = $0 })
+    }
+
+    /// Pastes the result into the focused field. Returns true when it could not be pasted and was
+    /// left on the clipboard instead (the caller must not restore the clipboard over it).
+    private func pasteIntoField(_ text: String, module: CustomAIModule, original: String,
+                                element: AXUIElement?, app: NSRunningApplication?,
+                                wrote: (Int) -> Void) async -> Bool {
+        // The LLM request takes seconds — focus may have moved to a password field. The
+        // model's answer must not be pasted there: it would corrupt the password being typed
+        // (and end up in the password manager as its value).
+        guard !CaretProbe.isSecureNow() else {
+            Log.warn(.modules, "CustomModule[\(module.name)]: secure-контекст — авто-вставка отменена, результат в буфере")
+            ClipboardManager.write(text)
+            badgePresenter?.showBadge(BadgeText.resultBuffered)
+            return true
+        }
+        // No field — nowhere to paste. The result stays on the clipboard, and we SAY so:
+        // silently switching the destination means losing the result.
+        guard CaretProbe.resolve(context: "module.insert").isEditable else {
+            Log.info(.modules, "CustomModule[\(module.name)]: поля нет — результат в буфере")
+            ClipboardManager.write(text)
+            badgePresenter?.showBadge(BadgeText.resultBuffered)
+            return true
+        }
+        ClipboardManager.write(text, transient: true)   // restored right after the paste
+        wrote(NSPasteboard.general.changeCount)
+        await TextInjector.sendKey(CGKeyCode(kVK_ANSI_V), flags: .maskCommand, source: .hidSystem)
+        LastActionStore.shared.record(before: original, after: text, element: element, app: app)
+        // Let the target app read the paste before the clipboard is restored under it.
+        try? await Task.sleep(nanoseconds: 600_000_000)
+        return false
     }
 
     // MARK: - LLM
@@ -255,18 +339,11 @@ final class CustomModuleRunner {
         }
         let model = store.model(for: .customModule(moduleId))
 
-        let systemPrompt = CustomAIModule.systemPrompt
-        switch entry.provider {
-        case .openai:
-            return try await OpenAIClient.complete(systemPrompt: systemPrompt,
-                                                   userText: prompt,
-                                                   model: model,
-                                                   apiKey: entry.value)
-        case .gemini:
-            return try await GeminiClient.complete(prompt: systemPrompt + "\n" + prompt,
-                                                   model: model,
-                                                   apiKey: entry.value)
-        }
+        return try await LLMCompletion.complete(provider: entry.provider,
+                                                systemPrompt: CustomAIModule.systemPrompt,
+                                                userText: prompt,
+                                                model: model,
+                                                apiKey: entry.value)
     }
 
 }

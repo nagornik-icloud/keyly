@@ -134,7 +134,7 @@ enum VitrinaFieldShots {
             ("overlay-pill-recording",
              AnyView(VoiceRecordingView(elapsedProvider: { 7 }, onCancel: {}, compact: true, state: recording))),
             ("overlay-badge-fixing",
-             AnyView(BadgeView(text: BadgeText.fixing, kind: .progress, snapshot: true))),
+             AnyView(BadgeView(BadgeText.fixing, snapshot: true))),
         ]
         for (id, view) in overlays {
             let renderer = ImageRenderer(content: view.fixedSize().padding(Theme.Elevation.pillShadowMargin).environment(\.colorScheme, .dark))
@@ -143,7 +143,7 @@ enum VitrinaFieldShots {
             guard let cg = renderer.cgImage else { fail("не удалось отрисовать \(id)") }
             write(cg, id: id, into: dir)
         }
-        texts["badge_text"] = BadgeText.fixing
+        texts["badge_text"] = BadgeText.fixing.text
 
         if let json = try? JSONSerialization.data(withJSONObject: texts, options: [.prettyPrinted, .sortedKeys]) {
             try? json.write(to: dir.appendingPathComponent("vitrina-field-texts.json"))

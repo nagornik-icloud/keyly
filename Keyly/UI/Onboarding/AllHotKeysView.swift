@@ -72,7 +72,7 @@ struct AllHotKeysView: View {
             .padding(.vertical, Theme.Space.m)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.keylyPlain)
         .keylyHoverHighlight(cornerRadius: 0)
         .help("hotkeys.all.open".loc)
     }

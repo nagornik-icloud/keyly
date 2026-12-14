@@ -72,9 +72,12 @@ enum TopCenterOverlaySlot {
 /// be a bare 90pt circle that expanded on the first word into a capsule three times
 /// wider, and it read as a swap, not a transition.
 ///
-/// The dot is gray and still (recording is not running, so we must not promise otherwise), the wave runs on its own
-/// (there is no input level here, but work is happening, and only motion can show it), and
-/// a caption takes the timer's place: a frozen counter reads as a hang, not as work.
+/// An arrow instead of the red dot (recording is not running, so we must not promise otherwise), the
+/// wave runs on its own (there is no input level here, but work is happening, and only motion can
+/// show it), and a caption takes the timer's place: a frozen counter reads as a hang, not as work.
+///
+/// The arrows and the gray check were once swapped for a gray pulsing dot and a green check; that
+/// look was reverted after it was seen live — the pill stays as quiet as it was.
 struct VoiceStatusRow: View {
     /// Catalog key with the phase caption.
     let titleKey: String
@@ -119,6 +122,7 @@ struct VoiceStatusRow: View {
 struct VoiceCopiedRow: View {
     var body: some View {
         HStack(spacing: 12) {
+            // Gray: the pill stays quiet. A green check was tried and reverted after it was seen live.
             Image(systemName: "checkmark.circle")
                 .font(.system(size: 15, weight: .semibold))
                 .foregroundStyle(Theme.Colors.fgMuted)

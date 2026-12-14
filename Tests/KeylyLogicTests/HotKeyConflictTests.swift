@@ -35,4 +35,15 @@ import Foundation
         ].map(\.messageKey)
         #expect(Set(keys).count == keys.count)
     }
+
+    /// Global holders carry a catalog key as the argument; inserted untranslated, the banner read
+    /// "…taken: menu.undo.". The user's own names (apps, modules, snippets) are inserted as is.
+    @Test func ключКаталогаПереводитсяТолькоУГлобальных() {
+        #expect(HotKeyConflictOwner.global(.undo).argumentIsCatalogKey)
+        #expect(HotKeyConflictOwner.global(.snippetPalette).argumentIsCatalogKey)
+        #expect(HotKeyConflictOwner.global(.cheatsheet).argumentIsCatalogKey)
+        #expect(!HotKeyConflictOwner.app(id: UUID(), name: "menu.undo").argumentIsCatalogKey)
+        #expect(!HotKeyConflictOwner.customModule(id: UUID(), name: "B").argumentIsCatalogKey)
+        #expect(!HotKeyConflictOwner.snippet(id: UUID(), title: "C").argumentIsCatalogKey)
+    }
 }

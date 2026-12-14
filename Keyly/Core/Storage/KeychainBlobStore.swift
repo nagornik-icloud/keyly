@@ -2,13 +2,16 @@ import Foundation
 import Security
 
 /// One generic-password item in the user's login keychain.
-final class KeychainBlobStore: SecretBlobStore {
+///
+/// `nonisolated` and `Sendable` (immutable): it is read off the main thread, because
+/// `SecItemCopyMatching` blocks its caller while macOS asks for the Keychain password.
+nonisolated final class KeychainBlobStore: SecretBlobStore, Sendable {
     struct KeychainError: Error { let status: OSStatus }
 
     private let service: String
     private let account: String
 
-    nonisolated init(service: String = AppIdentity.keychainService, account: String) {
+    init(service: String = AppIdentity.keychainService, account: String) {
         self.service = service
         self.account = account
     }

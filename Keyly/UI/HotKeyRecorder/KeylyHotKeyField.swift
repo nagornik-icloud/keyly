@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// Hotkey recording field: recorder, reset button and problem messages.
+/// Hotkey recording field: recorder, actions menu ("Remove", "Restore default") and problem messages.
 ///
 /// The "bare" key warning no longer STAYS on screen: the yellow line "while Keyly is running, F5
 /// will stop working in other apps" sat under every field and in every list row — the launcher
@@ -30,39 +30,24 @@ struct KeylyHotKeyField: View {
     }
 
     @Binding var keyCombo: KeyCombo?
-    /// The field width comes from TWO sizes instead of a number at every call site.
-    ///
-    /// There used to be five different ones: 200 on module screens, 170 in Settings, 170 in the snippet
-    /// editor, 160 in the launcher, 150 in the wizard. Unnoticeable individually, together they feel
-    /// homemade: the same field is a slightly different size every time.
-    /// There are two sizes because there really are two roles — a field on its own row and a field
-    /// in a dense list row.
-    enum Size {
-        /// The field ON ITS OWN — in Settings and the wizard, where there is no horizontal strip next to it.
-        ///
-        /// 140, not the old 190. The number is not eyeballed: the widest state of the field is
-        /// "Press a hotkey…" in both languages, 120.5pt plus 8+8 inner padding = 136.5pt.
-        /// 140 fits the same text without truncation and leaves 50pt less of a gap.
-        /// The width is FIXED here because there are neighbors on the right: a field sizing itself to
-        /// its value would push them while recording. In the horizontal strip there are no neighbors on
-        /// the right, so there the field hugs its value (see `fieldWithMenu`).
-        static let standalone: CGFloat = 140
-        /// In a list row next to a name, icon and actions.
-        static let inRow: CGFloat = 160
-    }
-
-    var width: CGFloat = Size.standalone
     var conflict: Conflict?
     /// Field identifier (`HotKeyFieldID`) — used by the field to learn whether the system rejected
     /// the registration of this particular shortcut.
     var fieldID: String?
-    /// Reset the shortcut. The button lives INSIDE the component: outside it ended up after the whole
+    /// Remove the shortcut. The action lives INSIDE the component: outside it ended up after the whole
     /// column, and the column is wider than the field because of messages — so the ✕ drifted a hundred
     /// and fifty points to the right of the field it belongs to.
     var onClear: (() -> Void)?
+    /// The out-of-the-box shortcut of this field, or `nil` where there is none.
+    ///
+    /// Gives the menu "Restore default". Without it the only way back after "Remove" was to
+    /// remember the combination and record it again, or to reset ALL shortcuts in Settings.
+    /// Restoring writes through the same binding as recording, so a default that is taken
+    /// by now raises the usual conflict under the field instead of landing twice.
+    var defaultCombo: KeyCombo?
     /// Which edge the field ITSELF is pinned to inside the messages column.
     ///
-    /// Messages are wider than the field (up to 360pt vs 160–200), so the column stretches to fit them.
+    /// Messages are wider than the field, so the column stretches to fit them.
     /// In a launcher row the field sits after a `Spacer()` — and at the moment of assignment it slid
     /// about 200pt left from under the cursor that had just clicked it. Pinning the field to the edge
     /// it lives at lets the message grow the other way: the field stays put, only the text moves.
@@ -95,6 +80,14 @@ struct KeylyHotKeyField: View {
         bareKeyNotice.message(fieldID: fieldID, combo: keyCombo)
     }
 
+    private var canRemove: Bool { keyCombo != nil && onClear != nil }
+
+    /// The default worth offering: none when the field already holds it.
+    private var restorableDefault: KeyCombo? {
+        guard let defaultCombo, defaultCombo != keyCombo else { return nil }
+        return defaultCombo
+    }
+
     private var registrationFailed: Bool {
         guard keyCombo != nil, let fieldID else { return false }
         return registration.isFailed(fieldID)
@@ -103,13 +96,13 @@ struct KeylyHotKeyField: View {
     var body: some View {
         VStack(alignment: fieldEdge, spacing: 6) {
             // Messages (conflict, registration failure, bare key) go UNDER the strip, not inside it:
-            // they are up to 360pt wide and would inflate the strip vertically on every taken shortcut.
+            // they are far wider than the field and would inflate the strip on every taken shortcut.
             if let rowLabel {
                 lyingRow(label: rowLabel)
             } else {
                 fieldWithMenu
                     // Shrink to content so the "…" sits right next to the field instead of drifting
-                    // to the edge of a wider detail (messages can be up to 360pt).
+                    // to the edge of a wider message.
                     .fixedSize(horizontal: true, vertical: true)
                     .frame(maxWidth: .infinity,
                            alignment: fieldEdge == .trailing ? .trailing : .leading)
@@ -118,6 +111,8 @@ struct KeylyHotKeyField: View {
             if registrationFailed {
                 // Separate from the conflict: a conflict is "taken inside Keyly, can be taken over",
                 // here the shortcut is held by something outside, and the only option is to pick another.
+                // Full width, like the conflict banner: capped at 360pt this one line broke into a
+                // column with the card empty beside it.
                 Label {
                     Text("hotkey.registrationFailed".loc)
                         .font(Theme.Typography.caption)
@@ -129,11 +124,11 @@ struct KeylyHotKeyField: View {
                         .font(.system(size: 11))
                         .foregroundStyle(Theme.Colors.danger)
                 }
-                .frame(maxWidth: 360, alignment: .leading)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
 
             if let conflict {
-                conflictBanner(conflict)
+                HotKeyConflictBannerView(conflict: conflict)
             }
 
             if rendersBareKeyNotice, let freshBareKeyWarning {
@@ -156,58 +151,6 @@ struct KeylyHotKeyField: View {
         }
     }
 
-    @ViewBuilder
-    private func conflictBanner(_ conflict: Conflict) -> some View {
-        // The action goes on a SEPARATE LINE under the text, not inline in the sentence.
-        //
-        // "Reassign" used to be the next element of the same HStack as the message. The message
-        // wraps (`fixedSize(vertical:)` at 360pt width), and the link ended up IN THE MIDDLE of the
-        // sentence: "This combination is already used for [Reassign] / the Voice module." The user
-        // reads nonsense and understands neither what the shortcut is taken by nor that "Reassign"
-        // is a button.
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(alignment: .firstTextBaseline, spacing: Theme.Space.s) {
-                Image(systemName: "exclamationmark.octagon.fill")
-                    .font(.system(size: 11))
-                    .foregroundStyle(Theme.Colors.danger)
-                Text(conflict.message)
-                    .font(Theme.Typography.caption)
-                    .foregroundStyle(Theme.Colors.fg)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .multilineTextAlignment(.leading)
-                Spacer(minLength: Theme.Space.s)
-                Button {
-                    conflict.onDismiss()
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 9, weight: .bold))
-                        .foregroundStyle(Theme.Colors.fgDim)
-                }
-                .buttonStyle(.borderless)
-                .help("common.close".loc)
-            }
-            if let onReassign = conflict.onReassign {
-                // NOT `.buttonStyle(.link)`: it draws in system blue, and in the conflict frame it is
-                // the only colored spot in the whole monochrome product — it reads as a foreign
-                // element rather than a Keyly action.
-                Button(action: onReassign) {
-                    Text("hotkey.conflict.reassign".loc)
-                        .font(Theme.Typography.caption)
-                        .foregroundStyle(Theme.Colors.accent)
-                        .underline()
-                }
-                .buttonStyle(.plain)
-            }
-        }
-        .padding(.horizontal, Theme.Space.s)
-        .padding(.vertical, 6)
-        .background(
-            RoundedRectangle(cornerRadius: Theme.Radius.sm, style: .continuous)
-                .fill(Theme.Colors.danger.opacity(0.12))
-        )
-        .frame(maxWidth: 360, alignment: .leading)
-    }
-
     /// The field and the actions menu. The menu is "…", not ✕: a cross to the right of the
     /// hotkey doesn't fit the style here.
     ///
@@ -217,37 +160,40 @@ struct KeylyHotKeyField: View {
     /// screens out of five.
     @ViewBuilder
     private var fieldWithMenu: some View {
-        let inRow = rowLabel != nil
         HStack(spacing: 6) {
-            // In the strip the field hugs its value.
-            //
-            // This is the answer to "takes up a huge width even though it literally contains one or
-            // two characters": the empty space used to be held by the FIELD ITSELF, with a 140–190pt
-            // box around "F3"; now the box fits the value, and the empty space is just the strip
-            // background.
-            //
-            // Locking the field into a fixed-width slot so the "…" wouldn't move while recording was
-            // tried. The cure was worse than the disease: the "…" ended up 76pt from its field and
-            // read as belonging to nothing. Better let it shift for the second of recording — the
-            // field changes its look at that moment anyway (dashes, accent, "Press a hotkey…").
-            field(inset: inRow)
-            if keyCombo != nil, let onClear {
+            field
+            if hasMenu {
                 Menu {
-                    Button("hotkey.reset".loc, action: onClear)
+                    // "Remove", not "Reset": Settings has "Reset hotkeys", which RESTORES the
+                    // defaults, and the same word here erased the shortcut — people chose it to
+                    // get ⌥⌘Z back and were left with no key at all.
+                    if canRemove, let onClear {
+                        Button("hotkey.remove".loc, action: onClear)
+                    }
+                    if let restorableDefault {
+                        Button("hotkey.restoreDefault".loc(restorableDefault.description)) {
+                            keyCombo = restorableDefault
+                        }
+                    }
                 } label: {
                     Image(systemName: "ellipsis")
-                        .font(.system(size: 12))
+                        .font(.system(size: Self.menuGlyphSize))
                         .foregroundStyle(Theme.Colors.fgDim)
+                        // The name goes ON THE LABEL, not only on the menu. The menu button takes
+                        // its AX title from the label's content — the "ellipsis" symbol, "More" — and
+                        // a name set on the menu from outside reached it on some screens and not on
+                        // others: on a custom command's screen this "…" read "More", while the
+                        // header "…" of the same screen, named inside its label, read its own name
+                        // (checked in the AX tree).
+                        .accessibilityLabel("hotkey.actions".loc)
                 }
                 .menuStyle(.borderlessButton)
                 .menuIndicator(.hidden)
                 // A project helper, not `.frame(width: 22)`: the target was 22×15pt vs 26×26pt for
                 // the same "…" in the module header — the smallest clickable element on the screen
-                // turned out to be the only entry point to the hotkey actions.
+                // turned out to be the only entry point to the hotkey actions. Outside the label: a
+                // frame inside it does not grow the menu button (the header "…" measured 20×14).
                 .iconHitArea("hotkey.actions".loc)
-                .help("hotkey.actions".loc)
-                // Without an explicit name the AX tree called the button "More" — an English system
-                // word in a Russian UI, and a blind user heard "more" without a hint of more WHAT.
                 .accessibilityLabel("hotkey.actions".loc)
                 .accessibilityIdentifier(fieldID.map { "keyly.hotkey.\($0).actions" }
                                          ?? "keyly.hotkey.actions")
@@ -255,19 +201,30 @@ struct KeylyHotKeyField: View {
         }
     }
 
+    private var hasMenu: Bool { canRemove || restorableDefault != nil }
+
+    /// Size of the "…" glyph and how much of the 26pt hit area is empty on each side of it.
+    ///
+    /// The strip's right edge is measured from the GLYPH, not from the hit area: padded from the hit
+    /// area, the "…" had 30pt of air on its right against 12pt left of the caption (12 padding +
+    /// 6.5 empty half of the hit area + 12 of HStack spacing before a zero-width `Spacer`).
+    /// The SF Symbol "ellipsis" at 12pt is 13pt wide (`NSImage(systemSymbolName:)`).
+    private static let menuGlyphSize: CGFloat = 12
+    private static let menuGlyphSlack: CGFloat = (26 - 13) / 2
+
     /// Horizontal strip: the setting name and the field sit side by side, the strip holds the card width.
     ///
     /// There is NO permanent hint on the right ("press a shortcut while the field is active"), even
     /// though the mockup had one: 250pt of text that is true for exactly one second in the life of the
     /// setting and is always visible. The field itself already plays the hint's role — while recording
-    /// it says "Press a hotkey…" and gets a dashed outline (`HotKeyRecorderNSView.updateLabel`).
+    /// it says "Recording keys…" when that fits and gets a dashed outline (`HotKeyRecorderNSView`).
     private func lyingRow(label: String) -> some View {
         HStack(spacing: Theme.Space.m) {
             SectionLabel(text: label)
             fieldWithMenu
-            Spacer(minLength: 0)
         }
-        .padding(.horizontal, Theme.Space.m)
+        .padding(.leading, Theme.Space.m)
+        .padding(.trailing, hasMenu ? Theme.Space.m - Self.menuGlyphSlack : Theme.Space.m)
         .padding(.vertical, Theme.Space.s)
         .background(
             RoundedRectangle(cornerRadius: Theme.Radius.md, style: .continuous)
@@ -287,33 +244,46 @@ struct KeylyHotKeyField: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    /// - Parameter inset: the field sits INSIDE the horizontal strip.
-    ///   Then it is recessed (`bg`, the darkest tone) with an accented edge rather than filled with
-    ///   the same `surfaceHover` as the strip. Otherwise "Layout" ended up with three nested frames
-    ///   of almost the same tone around two characters — card, strip, field — a layout defect.
-    private func field(inset: Bool) -> some View {
+    /// The field itself: ONE look on every screen — recessed, outlined, as wide as its value.
+    ///
+    /// It used to come in two: inside the module strip a recessed box hugging its value, everywhere
+    /// else (Settings, launcher rows, snippet editor, wizard) a filled box of a fixed 140–160pt around
+    /// the same two characters. Together with the Overview keycaps that made one shortcut look five
+    /// ways, and the wide box is exactly the complaint that started the strip: "the hotkey is
+    /// hidden somewhere on the right while taking up a huge width, even though it will contain one or
+    /// two characters". Hugging the value frees ≈100pt in a launcher row.
+    ///
+    /// Recessed (`bg`, the darkest tone) with an accented edge, not filled with `surfaceHover`: inside
+    /// the strip that fill made three nested frames of almost one tone around two characters — card,
+    /// strip, field.
+    ///
+    /// The width does not change while recording — `HotKeyRecorderNSView` holds it. It used to grow by
+    /// 69pt for the second of recording ("F3" → "Recording keys…") and shrink back, dragging the "…"
+    /// and the whole strip with it.
+    private var field: some View {
         // The test identifier is passed INSIDE, to the NSView itself: the SwiftUI modifier
         // `.accessibilityIdentifier` on a representable NSView doesn't reach the AX tree.
         HotKeyRecorderView(keyCombo: $keyCombo, fieldID: fieldID)
-            // In the strip the field takes ITS OWN width (`fixedSize`), but no narrower than 64pt: a
-            // 24pt box around a single "~" reads as a scrap rather than a field and is hard to hit
-            // with the mouse.
-            .fixedSize(horizontal: inset, vertical: false)
-            .frame(minWidth: inset ? 64 : width,
-                   maxWidth: inset ? nil : width,
-                   minHeight: Theme.Size.control,
-                   maxHeight: Theme.Size.control)
-            .background(
-                // The outline is mandatory: the fill matches the list row background, and without a
-                // frame the hotkey field dissolves — "F4" reads as plain text.
-                RoundedRectangle(cornerRadius: Theme.Radius.sm, style: .continuous)
-                    .fill(inset ? Theme.Colors.bg : Theme.Colors.surfaceHover)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: Theme.Radius.sm, style: .continuous)
-                            .stroke(registrationFailed ? Theme.Colors.danger
-                                    : inset ? Theme.Colors.borderStrong : Theme.Colors.border,
-                                    lineWidth: 1)
-                    )
-            )
+            // The width — value, minimum, held while recording — is the view's own (`preferredWidth`).
+            .fixedSize(horizontal: true, vertical: false)
+            .frame(minHeight: Theme.Size.control, maxHeight: Theme.Size.control)
+            .hotKeyFieldBox(failed: registrationFailed)
+    }
+}
+
+extension View {
+    /// The hotkey field's box — recessed fill and outline — shared by the live field and its
+    /// snapshot stand-in (`HotKeyFieldSnapshot`), so the two can't drift apart.
+    ///
+    /// The outline is mandatory: without a frame the hotkey field dissolves — "F4" reads as plain text.
+    func hotKeyFieldBox(failed: Bool = false) -> some View {
+        background(
+            RoundedRectangle(cornerRadius: Theme.Radius.sm, style: .continuous)
+                .fill(Theme.Colors.bg)
+                .overlay(
+                    RoundedRectangle(cornerRadius: Theme.Radius.sm, style: .continuous)
+                        .stroke(failed ? Theme.Colors.danger : Theme.Colors.borderStrong, lineWidth: 1)
+                )
+        )
     }
 }

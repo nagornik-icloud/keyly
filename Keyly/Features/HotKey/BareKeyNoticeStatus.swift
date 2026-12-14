@@ -4,10 +4,11 @@ import Combine
 /// Which hotkey field received a bare key RIGHT NOW.
 ///
 /// Why a separate object instead of `@State` inside the field. The warning is wider than the
-/// field itself (up to 360pt vs. 160–200), and while it lived inside the field's column, the
+/// field itself (up to 380pt vs. 160–200), and while it lived inside the field's column, the
 /// column stretched to fit it: in the launcher the field slid 200pt left from under the cursor,
-/// in the snippet editor footer the neighboring triggers field shrank by 120pt. Both numbers
-/// were measured with `launcher-row-*` and `snippet-footer-*` snapshot pairs.
+/// in the snippet editor the neighboring abbreviation field shrank by 120pt. Both numbers
+/// were measured with snapshot pairs (`launcher-row-*`; the snippet pair was retired once the
+/// editor placed the message under the whole row).
 ///
 /// Alignment can't fix this: for the message not to affect layout, it must be placed by
 /// WHOEVER owns the layout — and it can't while the state is locked inside the field view.

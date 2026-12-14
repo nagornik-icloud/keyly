@@ -120,10 +120,10 @@ enum AudioInputDevices {
 
     /// Assigns the user-selected input to the engine.
     ///
-    /// This used to live inside `RealtimeAudioCapture`, so the mic choice worked only in
-    /// "Type as you speak" mode: batch recording went through `AVAudioRecorder`, which can't be
-    /// assigned an input, and the picker there was hidden as a phantom. Now all recording goes
-    /// through the engine, and the assignment is shared.
+    /// Shared by the engines that CAN take an input: live typing (`RealtimeAudioCapture`) and the
+    /// level meter (`InputLevelMonitor`, only in live typing). The other methods record with
+    /// `AVAudioRecorder` from the system input — it can't be assigned one, so the picker is dimmed
+    /// there. (This comment used to say all recording goes through the engine; it doesn't.)
     ///
     /// Call BEFORE the first access to `outputFormat`: the engine caches the input format, and
     /// changing the device afterwards yields the old device's format — a squeal goes into the

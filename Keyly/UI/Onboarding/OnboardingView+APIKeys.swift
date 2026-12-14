@@ -1,20 +1,9 @@
 import SwiftUI
 import AppKit
 
-/// Why a key was rejected. One failure contract for all three consumers: previously ANY
-/// error collapsed into `.failure` and was drawn as "Key rejected" — no network, exhausted
-/// quota, provider outage and a wrong model were indistinguishable, and people went to
-/// replace a working key.
-enum KeyFailure: Equatable {
-    case rejected      // 401 — the key really is rejected
-    case quota         // 429 or exhausted quota
-    case provider      // 5xx — provider-side failure
-    case offline       // no network
-    case badModel      // key works, but the selected model is unavailable
-    case unknown(String)
-    /// Rejected by FORMAT, before any network call. Carries the catalog key and the substitution.
-    case badFormat(String, String)
-
+/// Wording of a key check failure. The reasons themselves and how an error maps to one live in
+/// `KeyCheck.swift`, which the test package links.
+extension KeyFailure {
     var short: String {
         switch self {
         case .rejected:  return "keys.status.rejected".loc
@@ -22,6 +11,11 @@ enum KeyFailure: Equatable {
         case .provider:  return "keys.status.provider".loc
         case .offline:   return "keys.status.offline".loc
         case .badModel:  return "keys.status.badModel".loc
+        case .noModelAccess: return "keys.status.noModelAccess".loc
+        case .noCredit:  return "keys.status.noCredit".loc
+        case .billing:   return "keys.status.billing".loc
+        case .spendLimit: return "keys.status.spendLimit".loc
+        case .tierCap:   return "keys.status.tierCap".loc
         case .unknown:   return "keys.status.unknown".loc
         case .badFormat: return "keys.status.badFormat".loc
         }
@@ -34,6 +28,11 @@ enum KeyFailure: Equatable {
         case .provider:  return "keys.status.provider.hint".loc
         case .offline:   return "keys.status.offline.hint".loc
         case .badModel:  return "keys.status.badModel.hint".loc
+        case .noModelAccess: return "keys.status.noModelAccess.hint".loc
+        case .noCredit:  return "keys.status.noCredit.hint".loc
+        case .billing:   return "keys.status.billing.hint".loc
+        case .spendLimit: return "keys.status.spendLimit.hint".loc
+        case .tierCap:   return "keys.status.tierCap.hint".loc
         // The provider's response body is NOT shown on screen: it is raw English JSON
         // that tells the user nothing. Details stay in the log, where they are actually read.
         case .unknown: return "keys.status.unknown.hint".loc
@@ -43,119 +42,74 @@ enum KeyFailure: Equatable {
     }
 }
 
-enum ValidationState: Equatable {
-    case unknown
-    case checking
-    case success
-    case failure(KeyFailure)
-
-    /// Compatibility for places that only care about the fact of failure.
-    static let failureGeneric = ValidationState.failure(.unknown(""))
-    var isFailure: Bool { if case .failure = self { return true }; return false }
-}
-
-/// Maps an error to a reason. One place for the whole app — otherwise three consumers
-/// write three different texts for the same HTTP code.
-func classifyKeyFailure(_ error: Error) -> KeyFailure {
-    let ns = error as NSError
-    if ns.domain == NSURLErrorDomain {
-        switch ns.code {
-        case NSURLErrorNotConnectedToInternet, NSURLErrorNetworkConnectionLost,
-             NSURLErrorCannotConnectToHost, NSURLErrorTimedOut:
-            return .offline
-        default: break
-        }
-    }
-    // Status code FIRST: it is unambiguous, while the provider may change the body any day.
-    // Classification used to rely on body text only, and any unfamiliar error format
-    // became a bare "error" with no hint of what to do.
-    if ns.domain.hasSuffix("Validate") {
-        switch ns.code {
-        case 401, 403: return .rejected
-        case 429:      return .quota
-        case 404:      return .badModel
-        case 500...599: return .provider
-        default:       break
-        }
-    }
-    let text = error.localizedDescription.lowercased()
-    if text.contains("401") || text.contains("unauthorized") || text.contains("invalid_api_key") {
-        return .rejected
-    }
-    if text.contains("429") || text.contains("quota") || text.contains("rate limit") {
-        return .quota
-    }
-    if text.contains("500") || text.contains("502") || text.contains("503") || text.contains("overloaded") {
-        return .provider
-    }
-    if text.contains("model") && (text.contains("not found") || text.contains("does not exist") || text.contains("404")) {
-        return .badModel
-    }
-    return .unknown(error.localizedDescription)
-}
-
 extension OnboardingView {
-    var settingsSectionAPIKeys: some View {
-        settingsCard(title: "keys.section.title".loc) {
-            // Privacy is a QUIET note (lime only on the shield icon), not a loud banner.
-            HStack(alignment: .top, spacing: Theme.Space.s) {
-                Image(systemName: "lock.shield")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(Theme.Colors.accent)
-                Text("keys.section.privacy".loc)
-                    .font(Theme.Typography.caption)
-                    .foregroundStyle(Theme.Colors.fgMuted)
-                    .fixedSize(horizontal: false, vertical: true)
-                Spacer(minLength: 0)
-            }
-            .padding(.bottom, Theme.Space.xs)
-
-            SectionLabel(text: "keys.section.saved".loc)
-            // One row per provider: header + inline "+ key" (not an orphan button below),
-            // and a quiet empty line when there are no keys — OpenAI and Gemini stay symmetric.
-            ForEach(APIProvider.allCases, id: \.self) { provider in
-                let providerKeys = apiKeyStore.keys.filter { $0.provider == provider }
-                VStack(alignment: .leading, spacing: Theme.Space.s) {
-                    HStack {
-                        Text(provider.title)
-                            .font(Theme.Typography.caption)
-                            .foregroundStyle(Theme.Colors.fgDim)
-                        Spacer()
-                        Button {
-                            newKeyProvider = provider
-                            newKeyName = ""
-                            newKeyValue = ""
-                            showAddKeySheet = true
-                        } label: {
-                            Label("keys.add.short".loc, systemImage: "plus")
-                                .font(Theme.Typography.caption)
-                        }
-                        .buttonStyle(.borderless)
-                        .tint(Theme.Colors.fgMuted)
-                    }
-                    if providerKeys.isEmpty {
-                        Text("keys.empty".loc)
-                            .font(Theme.Typography.body)
-                            .foregroundStyle(Theme.Colors.fgDim)
-                    } else {
-                        ForEach(providerKeys) { key in
-                            apiKeyRow(provider: provider, key: key)
-                        }
-                    }
+    /// The "AI keys" section (`NavItem.keys`). Keys are ADDED here; which key a feature uses is
+    /// picked on that feature's screen. So each row says where its key is used — or where it can be
+    /// picked — with links to those screens, instead of a "Use for…" menu.
+    var apiKeysScreen: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: Theme.Space.xl) {
+                KeylyScreenHeader(icon: "key", title: "sidebar.keys".loc,
+                                  subtitle: "keys.screen.subtitle".loc) {
+                    addKeyButton
                 }
-                .padding(.vertical, 2)
+                .keylyCard()
+
+                APIKeysListCard(
+                    keys: apiKeyStore.keys,
+                    keysLoading: apiKeyStore.keysLoading,
+                    keysUnknown: apiKeyStore.keysUnknown,
+                    row: { apiKeyRow($0) },
+                    pickPlaces: { key in pickPlaces(for: key).map(placeName) },
+                    onOpenPickPlace: { key, index in
+                        let places = pickPlaces(for: key)
+                        guard places.indices.contains(index) else { return }
+                        selection = placeScreen(places[index])
+                    })
             }
+            .frame(maxWidth: .infinity, alignment: .topLeading)
+        }
+        .contentEdgeFade()
+        // The network check on entering the list. It ran on entering Settings while the list lived
+        // there; a verdict a month old must not stand for "the key works today".
+        .onAppear { validateAllStoredKeys(forceReset: true) }
+        // Opened while the Keychain was still being read: check the keys once they are there.
+        .onChange(of: apiKeyStore.keysLoading) { _, loading in
+            if !loading { validateAllStoredKeys(forceReset: false) }
         }
     }
 
-    /// One saved key entry as a compact mini-card: name header + check status + actions
-    /// on top, the key field in dark style + "Select" below. It used to be 6 controls
-    /// crammed into one row with native light fields.
-    func apiKeyRow(provider: APIProvider, key: APIKeyEntry) -> some View {
-        let isSelectedEverywhere = apiKeyStore.selectedErrorFix.keyId == key.id &&
-            apiKeyStore.selectedErrorFix.provider == provider &&
-            apiKeyStore.selectedVoiceToText.keyId == key.id &&
-            apiKeyStore.selectedVoiceToText.provider == provider
+    /// The screen's one action. Primary while there is no key yet — then it is the whole point of
+    /// the screen; secondary next to a list of keys.
+    @ViewBuilder private var addKeyButton: some View {
+        let button = Button {
+            // The sheet has a provider choice; it opens on a provider with no key yet, since a
+            // second provider is the likelier addition than a second key of the same one.
+            let provider = APIProvider.allCases.first { p in !apiKeyStore.keys.contains { $0.provider == p } }
+            openAddKeySheet(provider: provider ?? .openai, context: nil)
+        } label: {
+            Label("keys.picker.add".loc, systemImage: "plus")
+        }
+        // Saving waits for the Keychain read anyway (`APIKeyAddFlowSheet`); a sheet that won't
+        // close would only puzzle. The list says what is going on.
+        .disabled(apiKeyStore.keysLoading)
+        .accessibilityIdentifier("keyly.keys.add")
+        if apiKeyStore.keys.isEmpty && !apiKeyStore.keysUnknown {
+            button.buttonStyle(KeylyPrimaryButtonStyle())
+        } else {
+            button.buttonStyle(KeylySecondaryButtonStyle())
+        }
+    }
+
+    /// One saved key entry: name, tail, check status and actions, and under it where the key is
+    /// used — each name opening that screen — or, used nowhere, where it can be picked.
+    func apiKeyRow(_ key: APIKeyEntry) -> some View {
+        let uses = apiKeyStore.uses(of: key.id, customModuleIds: customModules.map(\.id))
+        let places = pickPlaces(for: key)
+        // Where this key's unavailable model is picked: named in the row, and "Open the module"
+        // leads to the first of them rather than to whichever module comes first.
+        let wrongModelUses = KeyCheck.affected(uses: keyModelUses(), keyId: key.id, provider: key.provider,
+                                               badModels: keyBadModels[key.id] ?? [])
         return APIKeyRowView(
             name: Binding(
                 get: { key.name },
@@ -167,43 +121,71 @@ extension OnboardingView {
             ),
             validation: validationStatus[key.id] ?? .unknown,
             keyId: key.id,
-            isSelected: isSelectedEverywhere,
             onValidate: { validateKey(entry: key) },
             onDelete: { confirmDeleteKey(id: key.id, name: key.name) },
-            onSelect: {
-                let selection = APIKeySelection(provider: provider, keyId: key.id, model: key.model ?? defaultModel(for: provider))
-                apiKeyStore.select(context: .errorFix, selection: selection)
-                apiKeyStore.select(context: .voiceToText, selection: selection)
-            },
-            onSelectFor: { context in
-                let selection = APIKeySelection(provider: provider, keyId: key.id, model: key.model ?? defaultModel(for: provider))
-                apiKeyStore.select(context: context, selection: selection)
-            },
+            badModelIn: wrongModelUses.map { consumerName(for: $0.context) },
             onOpenModuleForModel: {
-                // Navigate to the FIRST consumer of the key — that is where the model picker is.
-                // No consumers — go to "Voice" as the most common case.
-                let targets = apiKeyStore.consumerTargets(of: key.id)
-                switch targets.first {
-                case .module(let kind)?: selection = .module(kind)
-                case .custom(let id)?:   selection = .custom(id)
-                case nil:                selection = .module(.voiceToText)
+                // The module whose model is unavailable — that is where the model picker is.
+                if let first = wrongModelUses.first, let screen = featureScreen(for: first.context) {
+                    selection = screen
+                    return
                 }
+                // Otherwise the FIRST consumer of the key; no consumers — "Voice" as the most common case.
+                selection = uses.first.map(useScreen) ?? .module(.voiceToText)
             },
             onRotate: { rotatingKeyId = key.id; rotatedValue = "" },
-            usedIn: apiKeyStore.consumers(of: key.id,
-                                          customModuleNames: Dictionary(uniqueKeysWithValues:
-                                              customModules.map { ($0.id, $0.name) })),
-            // Clicking a name opens the consumer's screen. Both lists have the same order —
-            // they are built by the same traversal, so the index addresses reliably.
+            usedIn: uses.map(useName),
+            // Clicking a name opens the screen where that feature's key is picked.
             onOpenConsumer: { index in
-                let targets = apiKeyStore.consumerTargets(of: key.id)
-                guard targets.indices.contains(index) else { return }
-                switch targets[index] {
-                case .module(let kind): selection = .module(kind)
-                case .custom(let id):   selection = .custom(id)
-                }
+                guard uses.indices.contains(index) else { return }
+                selection = useScreen(uses[index])
+            },
+            pickPlaces: places.map(placeName),
+            onOpenPickPlace: { index in
+                guard places.indices.contains(index) else { return }
+                selection = placeScreen(places[index])
             }
         )
+    }
+
+    /// A use as the key list names it. Voice is split only when recognition and processing are on
+    /// different keys; otherwise it is just "Voice".
+    func useName(_ use: APIKeyUsage.Use) -> String {
+        switch use {
+        case .errorFix:             return "module.errorFix.title".loc
+        case .voice(.both):         return "module.voiceToText.title".loc
+        case .voice(.recognition):  return "keys.use.voiceRecognition".loc
+        case .voice(.processing):   return "keys.use.voiceProcessing".loc
+        case .customModule(let id):
+            return customModules.first { $0.id == id }?.name ?? "modules.custom.new.name".loc
+        }
+    }
+
+    /// The screen where that use's key is picked.
+    func useScreen(_ use: APIKeyUsage.Use) -> NavItem {
+        featureScreen(for: use.context) ?? .commands
+    }
+
+    /// Where a key that is used nowhere can be picked: its provider decides (Claude — processing only).
+    func pickPlaces(for key: APIKeyEntry) -> [APIKeyUsage.Place] {
+        APIKeyUsage.pickPlaces(canRecognise: key.provider.canTranscribe)
+    }
+
+    func placeName(_ place: APIKeyUsage.Place) -> String {
+        switch place {
+        case .errorFix:           return "module.errorFix.title".loc
+        case .voice(.processing): return "keys.use.voiceProcessing".loc
+        case .voice:              return "module.voiceToText.title".loc
+        case .customCommands:     return "sidebar.commands".loc
+        }
+    }
+
+    func placeScreen(_ place: APIKeyUsage.Place) -> NavItem {
+        switch place {
+        case .errorFix:       return featureScreen(for: .errorFix) ?? .module(.errorFix)
+        case .voice:          return featureScreen(for: .voiceToText) ?? .module(.voiceToText)
+        case .customCommands: return .commands
+        }
     }
 
     /// Sheet for replacing a key's VALUE. Only the value: id, name and all module references
@@ -219,8 +201,14 @@ extension OnboardingView {
                     .font(Theme.Typography.caption)
                     .foregroundStyle(Theme.Colors.fgMuted)
                     .fixedSize(horizontal: false, vertical: true)
-                SecureField("keys.rotate.field".loc, text: $rotatedValue)
+                SecureField(keylyPlaceholder: "keys.rotate.field".loc, text: $rotatedValue)
                     .textFieldStyle(KeylyTextFieldStyle())
+                if let problem = APIKeyAddSheetView.foreignKeyProblem(rotatedValue, provider: key.provider) {
+                    Text(problem)
+                        .font(Theme.Typography.caption)
+                        .foregroundStyle(Theme.Colors.warning)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
             HStack {
                 Spacer()
@@ -242,61 +230,118 @@ extension OnboardingView {
                     rotatingKeyId = nil
                 }
                 .buttonStyle(KeylyPrimaryButtonStyle())
-                .disabled(rotatedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .disabled(rotatedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                          || rotatingKeyId.flatMap { id in apiKeyStore.keys.first { $0.id == id } }
+                                .flatMap { APIKeyAddSheetView.foreignKeyProblem(rotatedValue, provider: $0.provider) } != nil)
             }
         }
         .padding(Theme.Space.xl)
         .frame(minWidth: 420)
     }
 
+    /// The sheet and the write to the store live in `APIKeyAddFlowSheet` (the guide shows the same
+    /// sheet); the window checks the new key and closes the sheet.
     var addKeySheet: some View {
-        VStack(alignment: .leading, spacing: Theme.Space.l) {
-            Text("keys.add.title".loc)
-                .font(Theme.Typography.title(16))
-                .foregroundStyle(Theme.Colors.fg)
-            // Segments instead of a native Picker: there are two providers, and a dropdown
-            // for choosing one of two is an extra click and foreign typography on a screen
-            // built from our own components.
-            KeylySegmented(selection: $newKeyProvider,
-                           options: APIProvider.allCases.map { ($0, $0.title) })
-            TextField("keys.add.name".loc, text: $newKeyName)
-                .textFieldStyle(KeylyTextFieldStyle())
-            // prompt with Text(verbatim:), NOT a string literal: SwiftUI treats a literal as a
-            // LocalizedStringKey and pulls it into the catalog, where it lands as an untranslated
-            // key and fails the localization test. The provider key format is the same in all
-            // languages and is not translatable at all.
-            SecureField("", text: $newKeyValue,
-                        prompt: Text(verbatim: newKeyProvider == .openai ? "sk-..." : "AIza..."))
-                .textFieldStyle(KeylyTextFieldStyle())
-            // Where to get a key. Without this line someone seeing the word "API" for the first
-            // time hits a dead end in the first minute — and without a key three of seven modules
-            // stay silent. The field placeholder shows the expected key shape: a truncated or
-            // foreign format is visible immediately, before the network check.
-            Link(newKeyProvider == .openai
-                 ? "keys.add.whereOpenAI".loc
-                 : "keys.add.whereGemini".loc,
-                 destination: URL(string: newKeyProvider == .openai
-                                   ? "https://platform.openai.com/api-keys"
-                                   : "https://aistudio.google.com/apikey")!)
-                .font(Theme.Typography.caption)
-                .tint(Theme.Colors.fgMuted)
-            HStack(spacing: Theme.Space.s) {
-                Spacer()
-                Button("common.cancel".loc) { showAddKeySheet = false }
-                    .buttonStyle(KeylySecondaryButtonStyle())
-                Button("common.save".loc) {
-                    let entry = apiKeyStore.addKey(provider: newKeyProvider, name: newKeyName, value: newKeyValue, model: nil)
-                    validationStatus[entry.id] = .unknown
-                    showAddKeySheet = false
-                    validateKey(entry: entry)
-                }
-                .buttonStyle(KeylyPrimaryButtonStyle())
-                .disabled(newKeyValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        APIKeyAddFlowSheet(
+            provider: newKeyProvider,
+            context: newKeyContext,
+            onCancel: { showAddKeySheet = false },
+            onSaved: { entry in
+                validationStatus[entry.id] = .unknown
+                showAddKeySheet = false
+                validateKey(entry: entry)
             }
+        )
+    }
+
+    /// The missing-key toast was clicked: open the feature's OWN screen with the key sheet on it,
+    /// so after saving the user is already back where the key was needed, with the key in place.
+    func consumeAddKeyRequest() {
+        guard let context = model.addKeyFor else { return }
+        model.addKeyFor = nil
+        // Deferred: the same `showOnboarding` call also resets `selectedModule`, whose handler
+        // moves the window to Overview; this must land after it. A sheet raised in the same pass
+        // that creates the window may also simply not appear.
+        DispatchQueue.main.async {
+            // A custom module deleted since the toast → the key list, where keys are added.
+            let screen = featureScreen(for: context) ?? .keys
+            selection = screen
+            // After "Save" the person is looking at the rows the new key went into.
+            scrollToKeyPlace(of: screen)
+            openAddKeySheet(provider: apiKeyStore.currentSelection(for: context).provider, context: context)
         }
-        .padding(Theme.Space.xl)
-        .frame(minWidth: 420)
-        .background(Theme.Colors.bg)
+    }
+
+    /// An error toast was clicked: open the screen where that feature's key and model are chosen.
+    /// The toast used to open Settings as a whole, where neither a model nor a module is fixed.
+    func consumeOpenFeatureRequest() {
+        guard let context = model.openFeature else { return }
+        model.openFeature = nil
+        // Deferred for the same reason as `consumeAddKeyRequest`: `showOnboarding` resets
+        // `selectedModule`, whose handler moves the window to Overview.
+        DispatchQueue.main.async {
+            // A custom module deleted since the failure → the key list, where keys are fixed.
+            let screen = featureScreen(for: context) ?? .keys
+            selection = screen
+            // "Voice" is tall: its keys are step 3, below the window edge.
+            scrollToKeyPlace(of: screen)
+        }
+    }
+
+    /// The screen where a feature's key and model are chosen.
+    func featureScreen(for context: APIKeyContext) -> NavItem? {
+        switch context {
+        case .errorFix: return .module(.errorFix)
+        case .voiceToText, .textPolish: return .module(.voiceToText)
+        case .customModule(let id): return customModules.contains { $0.id == id } ? .custom(id) : nil
+        }
+    }
+
+    /// The feature's name as the key list shows it under "used in".
+    func consumerName(for context: APIKeyContext) -> String {
+        switch context {
+        case .errorFix:    return "module.errorFix.title".loc
+        case .voiceToText: return "module.voiceToText.title".loc
+        case .textPolish:  return "keys.consumer.voicePolish".loc
+        case .customModule(let id):
+            return customModules.first { $0.id == id }?.name ?? "modules.custom.new.name".loc
+        }
+    }
+
+    /// Every feature that has a key, with the model it actually sends — what "Check" has to try.
+    func keyModelUses() -> [KeyCheck.Use] {
+        let contexts: [APIKeyContext] = [.errorFix, .voiceToText, .textPolish]
+            + customModules.map { .customModule($0.id) }
+        return contexts.compactMap { context in
+            guard let entry = apiKeyStore.entry(for: apiKeyStore.currentSelection(for: context)) else { return nil }
+            var model = apiKeyStore.model(for: context)
+            if context == .textPolish {
+                // Processing never sends a transcription model: it falls back to the chat default
+                // (`TextPolishTarget.forVoice`), so that fallback is what gets checked.
+                model = TextPolishModel.resolve(picked: model,
+                                                transcriptionModelIDs: Set(TranscriptionModelCatalog.openAIIDs),
+                                                fallback: entry.provider.defaultModel)
+            }
+            return KeyCheck.Use(context: context, keyId: entry.id, model: model)
+        }
+    }
+
+    /// A model was picked for a feature: if its key was flagged for a wrong model, check it again
+    /// right away — the person sees whether the new choice fixed it without hunting for "Check".
+    func recheckAfterModelChange(keyId: UUID?) {
+        guard let keyId, validationStatus[keyId] == .failure(.badModel),
+              let entry = apiKeyStore.keys.first(where: { $0.id == keyId }) else { return }
+        validateKey(entry: entry)
+    }
+
+    /// Opens the "add key" sheet. `context` — the picker it was opened from: the recognition picker
+    /// offers only providers that can recognise speech, the processing picker assigns the new key
+    /// to processing; `nil` (keys screen) keeps the old rules.
+    /// The sheet starts with empty fields every time: they are its own state (`APIKeyAddFlowSheet`).
+    func openAddKeySheet(provider: APIProvider, context: APIKeyContext?) {
+        newKeyProvider = provider
+        newKeyContext = context
+        showAddKeySheet = true
     }
 
     func confirmDeleteKey(id: UUID, name: String) {
@@ -304,12 +349,26 @@ extension OnboardingView {
         alert.messageText = "keys.delete.title".loc
         // List of what will stop working. "Cannot be restored" is about the key itself, but the
         // user cares more about which modules go silent. Without names the cost cannot be judged.
-        let names = apiKeyStore.consumers(of: id,
-                                          customModuleNames: Dictionary(uniqueKeysWithValues:
-                                              customModules.map { ($0.id, $0.name) }))
-        alert.informativeText = names.isEmpty
-            ? "keys.delete.unused".loc(name)
-            : "keys.delete.used".loc(name, names.joined(separator: ", "))
+        var uses = apiKeyStore.uses(of: id, customModuleIds: customModules.map(\.id))
+        // Voice processing that would fall back to the recognition key does NOT stop working — its
+        // text goes to another key, maybe another provider. That is said by name instead of being
+        // listed among "will stop working" (and instead of rerouting silently).
+        var polishMoves: String?
+        if case .movesToRecognition(let fallbackId) = apiKeyStore.polishAfterDeleting(keyId: id),
+           let fallback = apiKeyStore.keys.first(where: { $0.id == fallbackId }) {
+            uses.removeAll { $0 == .voice(.processing) }
+            polishMoves = "keys.delete.polishMoves".loc(fallback.name, fallback.provider.title)
+        }
+        let names = uses.map(useName)
+        let base: String
+        if !names.isEmpty {
+            base = "keys.delete.used".loc(name, names.joined(separator: ", "))
+        } else if polishMoves != nil {
+            base = "keys.delete.irreversible".loc(name)
+        } else {
+            base = "keys.delete.unused".loc(name)
+        }
+        alert.informativeText = [base, polishMoves].compactMap { $0 }.joined(separator: " ")
         // "Cancel" FIRST — it becomes the default button, so Enter cancels rather than
         // deletes. Previously in all three alerts of the app Enter meant "Delete": a habit
         // of clicking through dialogs would cost the user a configured snippet, module
@@ -330,33 +389,50 @@ extension OnboardingView {
         switch provider {
         case .openai:
             switch context {
-            case .voiceToText:
-                // The voice picker selects the text PROCESSING model, not the transcription one.
-                // It used to offer transcription models — and the chosen one went into the
-                // processing chat request, which it does not accept: the user saw a
-                // "Processing failed" badge and text without paragraphs. The app picks the
-                // transcription model itself.
+            case .voiceToText, .textPolish:
+                // Chat models only. For OpenAI the `.voiceToText` model is what voice processing
+                // inherits ("same as recognition"); the transcription model has its own catalog
+                // (`TranscriptionModelCatalog`). Offering transcription models here once sent one
+                // into the processing chat request: "Processing failed" and no paragraphs.
                 fallthrough
             case .errorFix, .customModule:
-                // From most capable to lightest. Names verified with real API requests
-                // (2026-06): the non-existent gpt-5.5-mini (404) was removed.
-                // Note: gpt-5* are reasoning models (2-5s slower); for fast typo fixing
-                // gpt-4o-mini / gpt-4.1-nano are better.
-                base = ["gpt-5.5", "gpt-5.1", "gpt-5", "gpt-5-mini", "gpt-5-nano", "gpt-4.1", "gpt-4.1-mini", "gpt-4o", "gpt-4o-mini", "gpt-4.1-nano"]
+                // From most capable to lightest. Each one checked with real requests on 13.12.2026
+                // (Keyly's typo-fix prompt, Chat Completions): all three take `reasoning_effort:
+                // "none"` (`OpenAIModelQuirks`). Removed: gpt-5, gpt-5-mini, gpt-5-nano (OpenAI shut
+                // them down on 11.12.2026 — 404), gpt-4.1, gpt-4.1-mini, gpt-4o, gpt-4o-mini (shut
+                // down on 14.01.2027) and gpt-5.1 (01.04.2027) — https://developers.openai.com/api/docs/deprecations.
+                // A saved choice of any of them reads as the default, see `RetiredModels`.
+                base = ["gpt-5.5", "gpt-6.1-terra", "gpt-6-luna"]
             }
         case .gemini:
+            // ONE list for recognition and processing, so every model here must take AUDIO.
+            // Each id is in the live GET
+            // https://generativelanguage.googleapis.com/v1beta/models with `generateContent`, and its
+            // page https://ai.google.dev/gemini-api/docs/models/<id> lists Audio among the inputs.
+            // Removed: gemini-3-pro-preview (shut down, gone from the list),
+            // gemini-3.1-flash (never existed: neither in the list nor in the docs),
+            // gemini-3.1-flash-lite-preview (shut down per
+            // https://ai.google.dev/gemini-api/docs/deprecations — the list still returns it, so the
+            // list alone doesn't prove a model works). It also returns deprecated ids that only
+            // route to another model (gemini-2.5-flash → gemini-3.5-flash-lite, gemini-3.7-flash →
+            // gemini-3.8-flash): the target is offered, not the old id.
             base = [
                 "gemini-flash-latest",
                 "gemini-flash-lite-latest",
+                // Current stable Flash and Flash-Lite, no shutdown date announced.
+                "gemini-3.8-flash",
+                "gemini-3.5-flash-lite",
                 // gemini-2.5-flash removed: the API returned 404
                 // "no longer available to new users" — the model in the list was dead, and
                 // whoever picked it hit a rejection with no explanation.
+                // 2.5-flash-lite: "Access … requires prior Gemini 2.5 model usage" (deprecations page).
                 "gemini-2.5-flash-lite",
-                "gemini-3-flash-preview",
-                "gemini-3-pro-preview",
-                "gemini-3.1-flash",
-                "gemini-3.1-flash-lite-preview"
+                "gemini-3-flash-preview"
             ]
+        case .anthropic:
+            // Names checked against the live /v1/models list. Fastest and cheapest
+            // first: for edits Haiku is the sensible default, the others are seconds slower.
+            base = ["claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5"]
         }
         if let current, !current.isEmpty, !base.contains(current) {
             base.append(current)
@@ -365,6 +441,9 @@ extension OnboardingView {
     }
 
     func normalizeModelSelectionIfNeeded(context: APIKeyContext, provider: APIProvider) {
+        // Keys still being read: processing and custom modules read their key as "not there yet",
+        // and a model rewritten from that would be written over the person's real choice.
+        guard !apiKeyStore.keysLoading else { return }
         let current = apiKeyStore.model(for: context)
         let options = modelOptions(for: provider, context: context, current: nil)
         guard !options.isEmpty else { return }
@@ -387,6 +466,7 @@ extension OnboardingView {
     func syncValidationStatus(resetExisting: Bool = false) {
         let existingIds = Set(apiKeyStore.keys.map { $0.id })
         validationStatus = validationStatus.filter { existingIds.contains($0.key) }
+        keyBadModels = keyBadModels.filter { existingIds.contains($0.key) }
         for id in existingIds where resetExisting || validationStatus[id] == nil {
             validationStatus[id] = .unknown
         }
@@ -411,9 +491,12 @@ extension OnboardingView {
         #endif
         // Format BEFORE the network. A truncated tail yields the same 401 as a foreign key,
         // and the user goes off fixing the wrong thing. A request with a known-broken key is pointless.
-        let verdict = APIKeyFormat.check(entry.value, provider: entry.provider == .openai ? .openai : .gemini)
+        // The provider's own format — a switch, not a ternary: `== .openai ? .openai : .gemini`
+        // checked every non-OpenAI key against Gemini's "AIza" rule.
+        let verdict = APIKeyFormat.check(entry.value, provider: entry.provider.formatKind)
         if APIKeyFormat.blocksNetworkCheck(verdict), let message = APIKeyFormat.messageKey(for: verdict) {
             validationStatus[entry.id] = .failure(.badFormat(message.key, message.argument))
+            keyBadModels[entry.id] = nil
             Log.warn(.network, "Ключ отвергнут по формату: \(verdict)")
             return
         }
@@ -422,33 +505,42 @@ extension OnboardingView {
         if case .wrongPrefix = verdict {
             Log.warn(.network, "Префикс ключа непривычен для провайдера — проверяем по сети как обычно")
         }
+        // Every model the features send with this key, not the provider default: "ok" must mean
+        // the modules will work, and "wrong model" must name the model to change.
+        let models = KeyCheck.models(for: entry.id, provider: entry.provider, uses: keyModelUses())
         validationStatus[entry.id] = .checking
         Task {
-            do {
-                switch entry.provider {
-                case .openai: try await validateOpenAIKey(entry)
-                case .gemini: try await validateGeminiKey(entry)
+            var answers: [KeyCheck.Answer] = []
+            for model in models {
+                do {
+                    switch entry.provider {
+                    case .openai:    try await validateOpenAIKey(entry, model: model)
+                    case .gemini:    try await validateGeminiKey(entry, model: model)
+                    case .anthropic: try await validateAnthropicKey(entry, model: model)
+                    }
+                    answers.append(KeyCheck.Answer(model: model, failure: nil))
+                } catch {
+                    // Response body goes to the LOG, not the screen: the developer reads it there, while
+                    // the user needs a verdict and a next step.
+                    Log.warn(.network, "Проверка ключа на модели \(model) не прошла: \(LogSanitizer.sanitize(error.localizedDescription))")
+                    let failure = classifyKeyFailure(error)
+                    answers.append(KeyCheck.Answer(model: model, failure: failure))
+                    // A failure of the key or the account answers for every model — no point asking the rest.
+                    if failure != .badModel { break }
                 }
-                await MainActor.run {
-                    validationStatus[entry.id] = .success
-                    // The check time is stored so that "ok" does not look like an eternal truth:
-                    // the key may have been revoked yesterday while the mark dates from last month.
-                    KeyCheckLog.record(keyId: entry.id, at: Date())
-                }
-            } catch {
-                // Response body goes to the LOG, not the screen: the developer reads it there, while
-                // the user needs a verdict and a next step.
-                Log.warn(.network, "Проверка ключа не прошла: \(LogSanitizer.sanitize(error.localizedDescription))")
-                await MainActor.run {
-                    validationStatus[entry.id] = .failure(classifyKeyFailure(error))
-                    KeyCheckLog.record(keyId: entry.id, at: Date())
-                }
+            }
+            let outcome = KeyCheck.verdict(answers)
+            await MainActor.run {
+                validationStatus[entry.id] = outcome.state
+                keyBadModels[entry.id] = outcome.badModels.isEmpty ? nil : outcome.badModels
+                // The check time is stored so that "ok" does not look like an eternal truth:
+                // the key may have been revoked yesterday while the mark dates from last month.
+                KeyCheckLog.record(keyId: entry.id, at: Date())
             }
         }
     }
 
-    func validateOpenAIKey(_ entry: APIKeyEntry) async throws {
-        let modelToUse = entry.model?.isEmpty == false ? entry.model! : entry.provider.defaultModel
+    func validateOpenAIKey(_ entry: APIKeyEntry, model modelToUse: String) async throws {
         let url = URL(string: "https://api.openai.com/v1/chat/completions")!
         // max_completion_tokens, NOT max_tokens: reasoning models (gpt-5*) reject
         // max_tokens with 400 unsupported_parameter — otherwise a valid key was marked "Error".
@@ -471,8 +563,7 @@ extension OnboardingView {
         }
     }
 
-    func validateGeminiKey(_ entry: APIKeyEntry) async throws {
-        let modelToUse = entry.model?.isEmpty == false ? entry.model! : entry.provider.defaultModel
+    func validateGeminiKey(_ entry: APIKeyEntry, model modelToUse: String) async throws {
         var request: URLRequest
         do {
             request = try GeminiClient.generateContentRequest(model: modelToUse, apiKey: entry.value)
@@ -489,6 +580,21 @@ extension OnboardingView {
         if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
             let body = String(data: data, encoding: .utf8) ?? "HTTP \(http.statusCode)"
             throw NSError(domain: "GeminiValidate", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: body])
+        }
+    }
+
+    /// A short request to the MODEL, like the other two providers — not the model list. The list
+    /// answers for a key with no money on the account and for a model that doesn't exist, so it
+    /// would put a green "ok" exactly where every real request fails.
+    func validateAnthropicKey(_ entry: APIKeyEntry, model modelToUse: String) async throws {
+        let request = try AnthropicClient.request(model: modelToUse, system: nil, userText: "ping",
+                                                  apiKey: entry.value, maxTokens: 16)
+        // Shared session with the app's timeout (see `validateOpenAIKey`).
+        let (data, response) = try await LLMSession.shared.data(for: request)
+        if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+            let body = String(data: data, encoding: .utf8) ?? "HTTP \(http.statusCode)"
+            // The domain ends in "Validate" so `classifyKeyFailure` maps the status code.
+            throw NSError(domain: "AnthropicValidate", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: body])
         }
     }
 }

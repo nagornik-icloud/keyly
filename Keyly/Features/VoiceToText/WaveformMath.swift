@@ -44,9 +44,17 @@ enum WaveformMath {
         return minBar + span * (0.25 + 0.75 * wobble)
     }
 
+    /// How far the "processing" wave rises above the flat line, in points.
+    ///
+    /// Low on purpose: it used to swing up to 4 + 18 × 0.85 = 19.3 pt, taller than the live wave of
+    /// quiet speech (~13 pt), so after the stop the pill looked MORE like listening than while the
+    /// user was talking. "Thinking" is a small ripple running along the bars; "listening" owns the
+    /// full height.
+    static let processingRise: Double = 6
+
     /// Bar height of the traveling wave in the "processing" phase.
     static func processingHeight(time: TimeInterval, index: Int) -> Double {
         let wave = (sin(time * 3.0 - Double(index) * 0.55) + 1) / 2
-        return minBar + (maxBar - minBar) * wave * 0.85
+        return minBar + processingRise * wave
     }
 }

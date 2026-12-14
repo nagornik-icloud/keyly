@@ -49,10 +49,9 @@ enum DiskSpace {
     }
 
     /// Human-readable size. Gigabytes with one decimal: "1.3 GB" is readable, "1300000000" isn't.
-    static func format(_ bytes: Int64) -> String {
-        let formatter = ByteCountFormatter()
-        formatter.allowedUnits = [.useGB, .useMB]
-        formatter.countStyle = .file
-        return formatter.string(fromByteCount: bytes)
+    /// The locale is the language chosen in Keyly: `ByteCountFormatter` takes the system one, and
+    /// the Russian interface on an English Mac mixed Russian words with English units.
+    static func format(_ bytes: Int64, locale: Locale) -> String {
+        bytes.formatted(.byteCount(style: .file, allowedUnits: [.gb, .mb]).locale(locale))
     }
 }

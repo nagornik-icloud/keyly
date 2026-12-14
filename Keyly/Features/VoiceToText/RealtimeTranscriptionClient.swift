@@ -45,8 +45,11 @@ final class RealtimeTranscriptionClient: NSObject {
     private var urlSession: URLSession?
     private var isOpen = false
     private var didReceiveSessionCreated = false
-    private var pendingModel: String = "gpt-4o-mini-transcribe"
-    private var pendingLanguage: String = "ru"
+    /// The stream's transcription model — the one `RecognitionModelPlan` says recognises live.
+    /// It used to be written here and never read: the session went with a hardcoded name.
+    private var pendingModel: String = RecognitionModelPlan.streamingOpenAI[0]
+    /// `nil` — "Auto": no language goes to the server, it detects ru/en itself.
+    private var pendingLanguage: String?
     private var connectTimeoutTask: Task<Void, Never>?
     /// Item IDs for which we have already emitted a completed transcript — so that
     /// .completed and .done don't produce duplicates.
@@ -54,17 +57,11 @@ final class RealtimeTranscriptionClient: NSObject {
     private var didLogFirstDelta = false
 
     /// The Realtime session model is the chat wrapper of the WS session (GA: `gpt-realtime-2`).
-    /// The underlying transcription model (`gpt-realtime-whisper` / `gpt-4o-mini-transcribe`
-    /// etc.) goes separately in audio.input.transcription.model.
+    /// The underlying transcription model goes separately in audio.input.transcription.model.
     private static let realtimeSessionModel = "gpt-realtime-2"
 
-    /// The stream's transcription model. Kept as a constant because the prompt DEPENDS on its name
-    /// (`TranscriptionPrompt.text(forModel:)` doesn't send instructions to a whisper model),
-    /// and a literal in two places would drift from that decision on the first model change.
-    private static let transcriptionModel = "gpt-realtime-whisper"
-
     @MainActor
-    func connect(apiKey: String, model: String, language: String = "ru") {
+    func connect(apiKey: String, model: String, language: String?) {
         guard task == nil else { return }
         pendingModel = model
         pendingLanguage = language
@@ -159,10 +156,10 @@ final class RealtimeTranscriptionClient: NSObject {
         // confirm the same type ("realtime"). We don't send response.create — the model
         // generates nothing in reply, it only gives us input_audio_transcription.
         //
-        // To stream delta events we force gpt-realtime-whisper — other models
-        // (gpt-4o-mini-transcribe, gpt-4o-transcribe) inside a realtime session don't
-        // stream deltas, only the final segment. Plus delay="low" — the minimal server
-        // buffer before sending us a chunk.
+        // The model is the one the caller passed (`RecognitionModelPlan.streamingOpenAI`): only it
+        // sends deltas while the person speaks — the others in a realtime session answer only once
+        // the audio is closed (live probe, table in `RecognitionModelPlan`). What goes in
+        // the transcription block (and why without a prompt) — `RealtimeTranscriptionConfig`.
         let payload: [String: Any] = [
             "type": "session.update",
             "session": [
@@ -173,27 +170,8 @@ final class RealtimeTranscriptionClient: NSObject {
                             "type": "audio/pcm",
                             "rate": 24000
                         ],
-                        "transcription": [
-                            "model": Self.transcriptionModel,
-                            "language": pendingLanguage,
-                            "delay": "xhigh",
-                            // The prompt is COMPUTED FROM THE MODEL, not set as text.
-                            //
-                            // It is tempting to put a "don't answer the speech" ban here — that is
-                            // exactly the problem being solved. Not allowed: the transcription model
-                            // here is from the whisper family, and whisper doesn't follow instructions,
-                            // but their TEXT can leak into the output (see TranscriptionPrompt) — so
-                            // the user would get a piece of our ban in the field under the cursor
-                            // instead of their speech. The cure would be worse than the disease.
-                            //
-                            // So `text(forModel:)` decides: whisper gets only biasing (language,
-                            // terms), an instruction-following model also gets the ban. What protects
-                            // against "answering the speech" on this path is two STRUCTURAL
-                            // mechanisms, not text: `turn_detection: NSNull()` below and the item
-                            // role filter in `isHumanSpeech` — assistant text physically cannot
-                            // reach the field, whatever the model generates.
-                            "prompt": TranscriptionPrompt.text(forModel: Self.transcriptionModel)
-                        ],
+                        "transcription": RealtimeTranscriptionConfig.transcription(
+                            model: pendingModel, language: pendingLanguage),
                         "turn_detection": NSNull()
                     ]
                 ]

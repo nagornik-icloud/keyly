@@ -15,9 +15,9 @@ struct DesignGalleryView: View {
                     indicatorRow(.finalizing, "finalizing → «Обработка…»")
                 }
                 group("Тосты (поверх любых приложений)") {
-                    ToastShell(tint: Theme.Colors.danger, message: "Модель «gpt-5.5» недоступна для этого ключа. Выберите другую в настройках.")
+                    ToastShell(kind: .warning, message: "Модель «gpt-5.5» недоступна для этого ключа. Выберите другую в настройках.")
                         .frame(width: 420)
-                    ToastShell(tint: Theme.Colors.danger, message: "Текст вставлен в активное поле.")
+                    ToastShell(kind: .info, message: "Текст вставлен в активное поле.")
                         .frame(width: 420)
                 }
             }

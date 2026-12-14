@@ -40,18 +40,23 @@ extension OnboardingView {
     ///   the row and moves nothing;
     /// - the order matches: the combo is how the module is launched, and it comes FIRST, as on
     ///   "Layout". Previously the order differed between screens.
-    func hotkeyRow(label: String, fieldID: String, keyCombo: Binding<KeyCombo?>) -> some View {
+    /// - Parameter settingsKey: where a built-in combo is stored — gives the field its
+    ///   out-of-the-box value for "Restore default". `nil` for combos without one (custom modules).
+    func hotkeyRow(label: String, fieldID: String, settingsKey: String? = nil,
+                   keyCombo: Binding<KeyCombo?>) -> some View {
         // The bare-key warning lives INSIDE the field (KeylyHotKeyField): attached to the
         // wrapper, it reached only three screens out of six.
         KeylyHotKeyField(keyCombo: keyCombo,
                          conflict: hotKeyConflictBanner(fieldID),
                          fieldID: fieldID,
                          onClear: { keyCombo.wrappedValue = nil },
+                         defaultCombo: settingsKey.flatMap(HotKeyManager.defaultCombo(for:)),
                          rowLabel: label)
     }
 
     var hotKeySection: some View {
-        hotkeyRow(label: "hotkey.label".loc, fieldID: HotKeyFieldID.layout, keyCombo: hotKeyBinding(
+        hotkeyRow(label: "hotkey.label".loc, fieldID: HotKeyFieldID.layout,
+                  settingsKey: SettingsKeys.layoutHotKey, keyCombo: hotKeyBinding(
             fieldID: HotKeyFieldID.layout,
             get: { customHotKey },
             module: .layoutSwitch,
@@ -78,7 +83,8 @@ extension OnboardingView {
         // daily, the key is chosen once. It also matches "Layout", which has no key at
         // all — previously the hotkey sat in different places on different screens.
         VStack(alignment: .leading, spacing: Theme.Space.l) {
-            hotkeyRow(label: "hotkey.label".loc, fieldID: HotKeyFieldID.errorFix, keyCombo: hotKeyBinding(
+            hotkeyRow(label: "hotkey.label".loc, fieldID: HotKeyFieldID.errorFix,
+                      settingsKey: SettingsKeys.errorFixHotKey, keyCombo: hotKeyBinding(
                 fieldID: HotKeyFieldID.errorFix,
                 get: { customHotKeyErrorFix },
                 module: .errorFix,
@@ -88,253 +94,6 @@ extension OnboardingView {
                 }
             ))
             apiKeyPicker(context: .errorFix, title: "keys.picker.title".loc)
-        }
-    }
-
-    func voiceToggle(_ title: String, _ desc: String?, _ binding: Binding<Bool>) -> some View {
-        VStack(alignment: .leading, spacing: Theme.Space.xs) {
-            // Label on the left, switch pinned to the right edge (Spacer) — one toggle column as
-            // in Settings/Custom; the built-in Toggle label pushed the switch to the end of the text (jagged).
-            HStack {
-                Text(title)
-                    .font(Theme.Typography.body)
-                    .foregroundStyle(Theme.Colors.fg)
-                Spacer(minLength: Theme.Space.m)
-                Toggle("", isOn: binding)
-                    .toggleStyle(KeylyToggleStyle())
-                    .labelsHidden()
-            }
-            if let desc {
-                Text(desc)
-                    .font(Theme.Typography.caption)
-                    .foregroundStyle(Theme.Colors.fgMuted)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-        }
-    }
-
-    var voiceHotKeySection: some View {
-        // Recognition mode is the screen's CONTROLLING choice, so it comes FIRST.
-        // The key used to be on top: going top-down the user dutifully chose it, while the decision
-        // was made one row below, and in on-device mode the top control affected nothing.
-        // A dependent setting cannot come before what it depends on.
-        let mode = VoiceRecognitionMode(
-            rawValue: UserDefaults.standard.string(forKey: SettingsKeys.voiceRecognitionMode) ?? ""
-        ) ?? .default
-        return VStack(alignment: .leading, spacing: Theme.Space.l) {
-            // Combo FIRST — as on all other module screens. While it sat after the
-            // recognition blocks, its position also FLOATED with the mode: second with the
-            // on-device model, fourth in the cloud (the model block lives under `if`) —
-            // even though the hotkey does not depend on the mode at all.
-            hotkeyRow(label: "hotkey.label".loc, fieldID: HotKeyFieldID.voice, keyCombo: hotKeyBinding(
-                fieldID: HotKeyFieldID.voice,
-                get: { customHotKeyVoice },
-                module: .voiceToText,
-                assign: { combo in
-                    customHotKeyVoiceData = combo.flatMap { try? JSONEncoder().encode($0) }
-                    NotificationCenter.default.post(name: .customHotKeyChanged, object: nil)
-                }
-            ))
-            Divider().overlay(Theme.Colors.border)
-            voiceRecognitionBlock
-            Divider().overlay(Theme.Colors.border)
-            // Transcription model is its own choice. In cloud batch mode all three are
-            // available; in streaming mode whisper-1 drops out — it only returns the final
-            // segment, not deltas while speaking.
-            if mode != .onDevice {
-                transcriptionModelBlock(live: mode == .cloudLive)
-                Divider().overlay(Theme.Colors.border)
-            }
-            // The key is active in ALL modes. It used to be dimmed on the on-device model
-            // as "not needed" — which was false: the local model transcribes, but transcript
-            // processing still runs in the cloud, so without a key the user silently lost
-            // the "Polish" and "Rewrite" levels.
-            apiKeyPicker(context: .voiceToText, title: "keys.picker.title".loc)
-            Divider().overlay(Theme.Colors.border)
-            // hasKey is passed EXPLICITLY. Without it the default `true` kicked in, and the
-            // "Polish"/"Rewrite" levels looked available without a key — while at runtime
-            // `TextPolisher` quietly logged "level requires a key, none present" and returned raw
-            // text. The typo screen called the same block with the real value, so the hole was
-            // exactly here.
-            // Transcript processing is active in all modes: it runs in the cloud regardless of
-            // who transcribed. With the on-device model only the REASON the upper levels need
-            // a key changes, and in "while speaking" mode a warning is added: live text is
-            // rewritten after stopping.
-            TextPolishSection(
-                hasKey: APIKeyStore.shared.entry(
-                    for: APIKeyStore.shared.currentSelection(for: .voiceToText)) != nil,
-                needsKeyReason: mode == .onDevice ? "polish.needsKey.local".loc
-                                                  : "polish.needsKey".loc,
-                // The cloud warning used to reach ONLY users without a key: the line served as
-                // the reason a level was unavailable and disappeared once a key was added.
-                // So exactly the people whose text really goes to the cloud were told nothing
-                // about it anywhere ("are any requests made to OpenAI? why is that not written
-                // anywhere?").
-                //
-                // ONE line per block, present in every mode. The first version of the fix also
-                // appended "separate AI request" to each level description — three quiet repeats
-                // instead of one visible place, and each level grew to two lines, pushing the
-                // bottom of the screen below the fold.
-                footnote: polishFootnote(for: mode))
-            Divider().overlay(Theme.Colors.border)
-
-            // The try-out comes BEFORE the collapsed rare settings, not after. Initially
-            // it landed at the end of the card — below the window fold, under a section
-            // people open once in a lifetime. The try-out is needed right after setup,
-            // otherwise exactly the person it exists for (just set up, wants to confirm) won't find it.
-            VoiceTryOutSection(isReady: voiceTryOutReady, notReadyReason: voiceTryOutReason)
-            Divider().overlay(Theme.Colors.border)
-
-            // Rare settings are collapsed. The screen grew with every change and started
-            // cutting off mid-word in the default window: the app has no scroll bars, and
-            // a clipped caption reads as a broken screen, not as "scroll down".
-            // What stays on top is what people touch — method, model, key, hotkey and
-            // text processing; microphone, overlay placement and dictation language are
-            // set once.
-            // NOT `DisclosureGroup`: only its ~10pt system triangle is clickable, not the
-            // whole row with the caption. People click the words "Microphone, overlay,
-            // language" and get nothing; and the triangle sits right against the text. Same
-            // custom disclosure header as in "Settings → Advanced" — one pattern for the
-            // app, not two.
-            keylyDisclosureHeader(title: "voice.advanced".loc, isExpanded: $showVoiceAdvanced)
-
-            if showVoiceAdvanced {
-                VStack(alignment: .leading, spacing: Theme.Space.l) {
-                    VoiceInputDeviceSection(isSelectable: mode == .cloudLive)
-                    Divider().overlay(Theme.Colors.border)
-                    voiceIndicatorBlock
-                    Divider().overlay(Theme.Colors.border)
-                    voiceAfterDictationBlock
-                    Divider().overlay(Theme.Colors.border)
-                    // Dictation language does NOT apply to the on-device model: Parakeet
-                    // detects the language itself and has no language parameter at all.
-                    voiceLanguageBlock
-                        .keylyInapplicable(when: mode == .onDevice,
-                                           reason: "voice.language.localAuto".loc)
-                }
-                .padding(.top, Theme.Space.m)
-            }
-        }
-    }
-
-    /// What to say under the processing block. Each mode has its own line, but "a separate
-    /// AI request using the selected key" is in every one: processing costs money in all three,
-    /// and that is exactly what users could not find out anywhere. `TextPolishSection` shows it
-    /// only on levels that make a request — on "As spoken" it would describe work that does not happen.
-    private func polishFootnote(for mode: VoiceRecognitionMode) -> String {
-        switch mode {
-        // On-device is the only mode where going to the cloud contradicts expectations,
-        // so here the line says so directly.
-        case .onDevice:   return "polish.cloudAlways".loc
-        // "While speaking" additionally warns that already-shown text will be rewritten.
-        case .cloudLive:  return "polish.afterStop".loc
-        case .cloudBatch: return "polish.extraRequest".loc
-        }
-    }
-
-    /// The recognition method is aware of the selected key: whether live typing is available
-    /// depends on provider and model. This dependency used to be invisible — a saved
-    /// `whisper-1` silently switched the app into another mode.
-    private var voiceRecognitionBlock: some View {
-        let store = APIKeyStore.shared
-        let selection = store.currentSelection(for: .voiceToText)
-        return VoiceRecognitionSection(
-            provider: selection.provider,
-            model: store.model(for: .voiceToText),
-            hasKey: store.entry(for: selection) != nil
-        )
-    }
-
-    /// Transcription model choice. Separate from the text processing model: they are different
-    /// models, and a shared picker had already led to transcripts being sent as a chat request.
-    private func transcriptionModelBlock(live: Bool) -> some View {
-        let options = live ? TranscriptionModelCatalog.liveCapableOpenAIIDs
-                           : TranscriptionModelCatalog.openAIIDs
-        let current = TranscriptionModelCatalog.selectedOpenAI
-        // The catalog here is ENTIRELY OpenAI: `TranscriptionService` reads `selectedOpenAI`
-        // only in the OpenAI branch, while on Gemini the transcription model comes from the key row.
-        // So with a Gemini key this block showed `gpt-4o-transcribe ≈ $0.006/min` —
-        // someone else's model and price, and switching it affected nothing.
-        let providerIsOpenAI = APIKeyStore.shared.currentSelection(for: .voiceToText).provider == .openai
-        return VStack(alignment: .leading, spacing: Theme.Space.s) {
-            SectionLabel(text: "voice.recognitionModel".loc)
-            Menu {
-                ForEach(options, id: \.self) { option in
-                    Button {
-                        UserDefaults.standard.set(option, forKey: SettingsKeys.voiceTranscriptionModel)
-                    } label: {
-                        // Price per MINUTE of audio — in the menu too, not only for the selected one.
-                        Label(ModelPricing.perMinute(for: option).map { "\(option)   ≈ \($0)" } ?? option,
-                              systemImage: option == current ? "checkmark" : "waveform")
-                    }
-                }
-            } label: {
-                pickerField(text: options.contains(current) ? current : options.first ?? current,
-                            // Per MINUTE, not per call: transcription is billed by audio length.
-                            subtitle: ModelPricing.perMinute(
-                                for: options.contains(current) ? current : options.first ?? current)
-                                .map { "pricing.perMinute".loc($0) },
-                            isPlaceholder: false)
-            }
-            .buttonStyle(.plain)
-            .frame(minWidth: Theme.Size.picker, maxWidth: .infinity)
-            .keylyInapplicable(when: !providerIsOpenAI,
-                               reason: "voice.recognitionModel.geminiNote".loc)
-            if live, providerIsOpenAI {
-                Text("voice.recognitionModel.liveNote".loc)
-                    .font(Theme.Typography.caption)
-                    .foregroundStyle(Theme.Colors.fgMuted)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-        }
-    }
-
-    private var voiceIndicatorBlock: some View {
-        VStack(alignment: .leading, spacing: Theme.Space.m) {
-            SectionLabel(text: "voice.indicator".loc)
-            KeylyOptionGroup(
-                selection: Binding(
-                    get: { VoiceIndicatorPlacement(rawValue: voiceIndicatorPlacement) ?? .default },
-                    set: { voiceIndicatorPlacement = $0.rawValue }
-                ),
-                options: [
-                    KeylyOption(value: .topCenter,
-                                title: VoiceIndicatorPlacement.topCenter.titleKey.loc,
-                                subtitle: "voice.indicator.topCenter.hint".loc),
-                    KeylyOption(value: .bottomCenter,
-                                title: VoiceIndicatorPlacement.bottomCenter.titleKey.loc,
-                                subtitle: "voice.indicator.bottomCenter.hint".loc),
-                    KeylyOption(value: .topTrailing,
-                                title: VoiceIndicatorPlacement.topTrailing.titleKey.loc,
-                                subtitle: "voice.indicator.topTrailing.hint".loc),
-                ]
-            )
-            voiceToggle("voice.indicator.timer".loc, nil, $voiceIndicatorShowTimer)
-        }
-    }
-
-    /// What happens to the text once it is pasted — its own group, not a plate setting.
-    private var voiceAfterDictationBlock: some View {
-        VStack(alignment: .leading, spacing: Theme.Space.m) {
-            SectionLabel(text: "voice.afterDictation".loc)
-            voiceToggle("voice.keepInClipboard".loc, "voice.keepInClipboard.hint".loc, $voiceKeepInClipboard)
-        }
-    }
-
-    private var voiceLanguageBlock: some View {
-        VStack(alignment: .leading, spacing: Theme.Space.m) {
-            SectionLabel(text: "voice.language".loc)
-            KeylySegmented(
-                selection: Binding(
-                    get: { VoiceLanguage(rawValue: voiceLanguage) ?? .default },
-                    set: { voiceLanguage = $0.rawValue }
-                ),
-                options: [
-                    (.auto, "voice.language.auto".loc),
-                    (.ru, "voice.language.ru".loc),
-                    (.en, "voice.language.en".loc),
-                ]
-            )
         }
     }
 
@@ -350,18 +109,23 @@ extension OnboardingView {
             // Text updated: the hotkey NO longer selects the whole field unconditionally —
             // it respects the selection. The old wording described behavior that is gone,
             // and instructions that contradict reality are worse than none.
+            // The undo line names the REAL shortcut: "with the undo hotkey" told
+            // a worried user that a way back exists, but not which keys it is.
             return [
                 "errorfix.tip.scope".loc,
                 "errorfix.tip.network".loc,
-                "errorfix.tip.undo".loc
+                assignedUndoKey.map { "errorfix.tip.undo".loc($0) } ?? "undo.hint.unassigned".loc
             ]
         case .voiceToText:
             // Exactly THREE lines. A fourth ("audio in a temporary file") answered a
             // question the user is not asking at that moment and crowded out the main
             // thing — what to do by hand.
+            // The insert line follows the method: "stays on the clipboard" is false for live
+            // typing, which types into the field and leaves the clipboard alone.
+            let live = VoiceRecognitionMode.resolved(stored: voiceRecognitionModeRaw).isLive
             return [
                 "voice.tip.press".loc,
-                "voice.tip.insert".loc,
+                (live ? "voice.tip.insert.live" : "voice.tip.insert").loc,
                 "voice.tip.local".loc
             ]
         case .appLauncher:
@@ -407,23 +171,37 @@ extension OnboardingView {
             if same(combo, assigned) { return .global(kind) }
         }
 
+        return listHolder(for: combo,
+                          ignoringAppID: ignoringAppID,
+                          ignoringCustomModuleId: ignoringCustomModuleId,
+                          ignoringSnippetId: ignoringSnippetId)
+    }
+
+    /// Holders from the user's LISTS — launcher apps, custom modules, snippets.
+    ///
+    /// A separate step because "Reset hotkeys" needs exactly this part: it rewrites the built-in
+    /// and global combos all together, so only these lists can already hold a default.
+    func listHolder(for combo: KeyCombo,
+                    ignoringAppID: UUID? = nil,
+                    ignoringCustomModuleId: UUID? = nil,
+                    ignoringSnippetId: UUID? = nil) -> HotKeyConflictOwner? {
         for app in appLaunchShortcuts {
             if let ignore = ignoringAppID, ignore == app.id { continue }
-            if same(combo, app.keyCombo) {
+            if app.keyCombo == combo {
                 return .app(id: app.id, name: app.displayName)
             }
         }
 
         for mod in customModules {
             if let ignore = ignoringCustomModuleId, ignore == mod.id { continue }
-            if same(combo, mod.hotKey) {
+            if mod.hotKey == combo {
                 return .customModule(id: mod.id, name: mod.name)
             }
         }
 
         for snippet in snippets {
             if let ignore = ignoringSnippetId, ignore == snippet.id { continue }
-            if same(combo, snippet.hotKey) {
+            if snippet.hotKey == combo {
                 return .snippet(id: snippet.id, title: snippet.displayTitle.loc)
             }
         }
@@ -474,10 +252,8 @@ extension OnboardingView {
     /// one combo at a time, and a second banner would mean the first was forgotten.
     func hotKeyConflictBanner(_ fieldID: String) -> KeylyHotKeyField.Conflict? {
         guard let conflict = hotKeyConflict, conflict.fieldID == fieldID else { return nil }
-        let message = conflict.owner.argument.map { conflict.owner.messageKey.loc($0) }
-            ?? conflict.owner.messageKey.loc
         return KeylyHotKeyField.Conflict(
-            message: message,
+            message: conflict.owner.message,
             onReassign: conflict.owner.isReleasable ? conflict.apply : nil,
             onDismiss: { hotKeyConflict = nil }
         )
@@ -524,5 +300,10 @@ extension OnboardingView {
     /// `flatMap { try? JSONDecoder()... }` would diverge on the first format change.
     func decodeCombo(_ data: Data?) -> KeyCombo? {
         data.flatMap { try? JSONDecoder().decode(KeyCombo.self, from: $0) }
+    }
+
+    /// The undo shortcut as it is actually assigned right now; `nil` when it was cleared.
+    var assignedUndoKey: String? {
+        decodeCombo(customHotKeyUndoData)?.description
     }
 }

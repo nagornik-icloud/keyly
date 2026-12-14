@@ -13,11 +13,36 @@ import Foundation
 ///   "transcription engine" prompt (cookbook realtime out-of-band).
 enum TranscriptionPrompt {
 
-    /// Context for recognition accuracy (biasing), not a behavior instruction.
-    static let biasingContext = """
+    /// Context for recognition accuracy (biasing), not a behavior instruction — per dictation
+    /// language (`VoiceLanguage.apiCode`, `nil` = "Auto (ru + en)").
+    ///
+    /// It was one text for every language — "the audio is in Russian" — so "English" on the screen
+    /// changed nothing in "Insert all at once", and English dictation went to the model announced
+    /// as Russian.
+    static func biasing(language: String?) -> String {
+        switch language {
+        case "ru": return russianBiasing
+        case "en": return englishBiasing
+        default:   return autoBiasing
+        }
+    }
+
+    static let russianBiasing = """
     Аудио на русском языке. Возможны вкрапления английских слов, имён, брендов и \
     технических терминов — их записывай в оригинальной форме. Возможен фоновый шум \
     и несколько говорящих.
+    """
+
+    /// In English: whisper follows the language of the prompt itself, so a Russian text here would
+    /// pull English speech toward Russian.
+    static let englishBiasing = """
+    The audio is in English. Names, brands and technical terms may occur — write them in their \
+    original form. Background noise and several speakers are possible.
+    """
+
+    static let autoBiasing = """
+    Аудио на русском или английском языке, возможно вперемешку. Имена, бренды и технические \
+    термины записывай в оригинальной форме. Возможен фоновый шум и несколько говорящих.
     """
 
     /// A hard ban on interpretation — for models capable of "answering" speech.
@@ -44,11 +69,19 @@ enum TranscriptionPrompt {
         !modelID.lowercased().contains("whisper")
     }
 
-    /// The prompt for a specific recognition model. An instruction-following model gets the
-    /// interpretation ban before the biasing; whisper-1 gets only the biasing (it ignores
-    /// the instruction, and its text can leak into the output).
-    static func text(forModel modelID: String) -> String {
-        guard interpretsInstructions(modelID) else { return biasingContext }
-        return verbatimInstruction + "\n\n" + biasingContext
+    /// Whether the model accepts the `prompt` field at all. `gpt-realtime-whisper` (the streaming
+    /// model) rejects it with "The 'prompt' parameter is not supported for this model" and the whole
+    /// live session fails — see `RealtimeTranscriptionConfig`. `whisper-1` on the file path takes it.
+    static func acceptsPrompt(_ modelID: String) -> Bool {
+        !modelID.lowercased().contains("realtime-whisper")
+    }
+
+    /// The prompt for a specific recognition model and dictation language. An instruction-following
+    /// model gets the interpretation ban before the biasing; whisper-1 gets only the biasing (it
+    /// ignores the instruction, and its text can leak into the output).
+    static func text(forModel modelID: String, language: String?) -> String {
+        let biasing = biasing(language: language)
+        guard interpretsInstructions(modelID) else { return biasing }
+        return verbatimInstruction + "\n\n" + biasing
     }
 }

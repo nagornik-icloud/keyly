@@ -96,10 +96,10 @@ struct SnippetPaletteView: View {
             Group {
                 if snapshot {
                     Text(snapshotQuery.isEmpty ? "palette.search".loc : snapshotQuery)
-                        .foregroundStyle(snapshotQuery.isEmpty ? Theme.Colors.fgDim : Theme.Colors.fg)
+                        .foregroundStyle(snapshotQuery.isEmpty ? Theme.Colors.fgMuted : Theme.Colors.fg)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 } else {
-                    TextField("palette.search".loc, text: $query)
+                    TextField(keylyPlaceholder: "palette.search".loc, text: $query)
                         .textFieldStyle(.plain)
                         .focused($searchFocused)
                         .onSubmit { pickSelected() }
@@ -148,11 +148,9 @@ struct SnippetPaletteView: View {
                         .foregroundStyle(Theme.Colors.fg)
                         .lineLimit(1)
                 }
-                if !snippet.triggers.isEmpty {
-                    Text(snippet.triggers.joined(separator: " · "))
-                        .font(Theme.Typography.mono(10))
-                        .foregroundStyle(Theme.Colors.fgDim)
-                        .lineLimit(1)
+                // The same tags as in the list on the left: one thing, one look.
+                if snippet.triggers.contains(where: { !$0.isEmpty }) || snippet.hotKey != nil {
+                    SnippetCallLine(triggers: snippet.triggers, shortcut: snippet.hotKey?.description)
                 }
                 previewBody(snippet.content)
                 Spacer(minLength: 0)
@@ -202,16 +200,21 @@ struct SnippetPaletteView: View {
                 // 49 → 36 → 46pt. An invisible placeholder removed the zigzag but shifted the title
                 // 7.5pt away from its own trigger keycap. So an unnamed snippet shows not a
                 // repeat but the CONTINUATION: what did not fit into the title.
+                //
+                // System font, not mono: this line is the snippet's TEXT, and the theme keeps mono
+                // for hotkeys, numbers and triggers. Mono made prose read as code and cut
+                // "Moscow, Lenina st., 1…" at the 22nd character; same recipe as the hint line
+                // under a title on Overview.
                 Text(secondLine(for: snippet))
-                    .font(Theme.Typography.mono(10))
+                    .font(Theme.Typography.caption)
                     .foregroundStyle(Theme.Colors.fgDim)
                     .lineLimit(1)
             }
         } trailing: {
-            // Triggers as keycaps: the snippet is invoked by them, so they are more useful than the tail of the text.
-            HStack(spacing: 4) {
-                ForEach(snippet.triggers.prefix(2), id: \.self) { HotkeyChip(text: $0, kind: .literal) }
-            }
+            // How the snippet is called: abbreviations as tags (they are typed), the shortcut as
+            // a keycap (it is pressed). Both used to be keycaps, so "@@" read as a key to press.
+            SnippetCallLine(triggers: snippet.triggers, shortcut: snippet.hotKey?.description,
+                            alignment: .trailing)
         }
         .background(isSelected ? Theme.Colors.accentSoft : .clear)
         .overlay(alignment: .leading) {
@@ -262,9 +265,12 @@ struct SnippetPaletteView: View {
             }
             hint("esc", "palette.hint.close".loc)
             Spacer(minLength: 0)
-            Text("palette.count".loc(results.count))
-                .font(Theme.Typography.mono(10))
-                .foregroundStyle(Theme.Colors.fgDim)
+            // No counter at zero: "Nothing found" above already says it, and "0 snippets" is noise.
+            if hasResults {
+                Text("palette.count".loc(results.count))
+                    .font(Theme.Typography.mono(10))
+                    .foregroundStyle(Theme.Colors.fgDim)
+            }
         }
         .padding(.horizontal, Theme.Space.l)
         .frame(height: 34)

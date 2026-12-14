@@ -1,7 +1,10 @@
 import Foundation
 
 /// A place that keeps one opaque secret blob (Keychain in the app, memory in tests).
-protocol SecretBlobStore: AnyObject {
+///
+/// `nonisolated`, like `SecretMigration`: the Keychain is read off the main thread — a Keychain
+/// password prompt used to hold the whole launch (`APIKeyVault.load`).
+nonisolated protocol SecretBlobStore: AnyObject {
     /// nil = nothing stored yet. Throws when the store exists but cannot be read
     /// (access denied, keychain locked) — that is not the same as "empty".
     func read() throws -> Data?
@@ -9,7 +12,7 @@ protocol SecretBlobStore: AnyObject {
 }
 
 /// Moves secrets out of plain-text UserDefaults into a `SecretBlobStore`.
-enum SecretMigration {
+nonisolated enum SecretMigration {
     enum Outcome: Equatable {
         /// Vault readable and empty, no plain copy either.
         case nothingToMove

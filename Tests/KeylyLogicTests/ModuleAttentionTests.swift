@@ -51,4 +51,42 @@ struct ModuleAttentionTests {
         #expect(ModuleAttention.disabled.labelKey != nil)
         #expect(ModuleAttention.incomplete.labelKey != nil)
     }
+
+    // MARK: - A row for several functions ("Layout & typos", "Custom commands")
+
+    @Test("Раскладка выключена, опечаткам нужен ключ — у строки жёлтая точка про ключ")
+    func incompleteBeatsDisabledAcrossModules() {
+        let layout = ModuleAttention.resolve(isEnabled: false, hasHotKey: true,
+                                             needsKey: false, hasKey: false)
+        let typos = ModuleAttention.resolve(isEnabled: true, hasHotKey: true,
+                                            needsKey: true, hasKey: false)
+        #expect(ModuleAttention.worst([layout, typos]) == .incomplete)
+        #expect(ModuleAttention.worst([typos, layout]) == .incomplete)
+    }
+
+    @Test("Одна выключена, другая в порядке — красная точка")
+    func disabledBeatsReady() {
+        #expect(ModuleAttention.worst([.none, .disabled]) == .disabled)
+    }
+
+    @Test("Обе в порядке — точки нет")
+    func allReadyHasNoDot() {
+        #expect(ModuleAttention.worst([.none, .none]) == .none)
+    }
+
+    @Test("Встроенная функция: точка по той же причине, что плашка в шапке (модель не скачана — точка есть)")
+    func builtInFollowsItsWarning() {
+        #expect(ModuleAttention.resolve(isEnabled: true, hasBlocker: true) == .incomplete)
+        #expect(ModuleAttention.resolve(isEnabled: true, hasBlocker: false) == .none)
+    }
+
+    @Test("Встроенная выключенная функция — «выключено», причина под ней не считается")
+    func builtInDisabledWins() {
+        #expect(ModuleAttention.resolve(isEnabled: false, hasBlocker: true) == .disabled)
+    }
+
+    @Test("Своих команд нет — точки нет")
+    func emptyHasNoDot() {
+        #expect(ModuleAttention.worst([]) == .none)
+    }
 }

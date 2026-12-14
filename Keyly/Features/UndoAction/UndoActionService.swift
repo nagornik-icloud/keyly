@@ -24,13 +24,13 @@ final class UndoActionService {
         defer { token.release() }
 
         guard let record = LastActionStore.shared.lastRecord else {
-            badgePresenter?.showBadge(BadgeText.undoNothing, kind: .info)
+            badgePresenter?.showBadge(BadgeText.undoNothing)
             return
         }
         guard !record.isExpired else {
             Log.warn(.undo, "UndoAction: запись устарела (\(Int(UndoRecord.lifetime)) с)")
             LastActionStore.shared.clear()
-            badgePresenter?.showBadge(BadgeText.undoExpired, kind: .warning)
+            badgePresenter?.showBadge(BadgeText.undoExpired)
             return
         }
 
@@ -42,7 +42,7 @@ final class UndoActionService {
                                                        before: record.beforeText,
                                                        after: record.afterText) else {
                 Log.warn(.undo, "UndoAction: вставленный фрагмент не найден или изменён — отказ")
-                badgePresenter?.showBadge(BadgeText.undoChanged, kind: .warning)
+                badgePresenter?.showBadge(BadgeText.undoChanged)
                 return
             }
             if AXUIElementSetAttributeValue(element, kAXValueAttribute as CFString,
@@ -80,7 +80,7 @@ final class UndoActionService {
         // Keys go to the OS's REAL focus, and during activation it may have moved to a password field.
         guard !CaretProbe.isSecureNow() else {
             Log.warn(.undo, "UndoAction: secure-поле — откат через клавиатуру отменён")
-            badgePresenter?.showBadge(CaretProbe.secureInputLooksStuck() ? BadgeText.secureStuck : BadgeText.secureField, kind: .warning)
+            badgePresenter?.showBadge(CaretProbe.secureInputLooksStuck() ? BadgeText.secureStuck : BadgeText.secureField)
             return
         }
 

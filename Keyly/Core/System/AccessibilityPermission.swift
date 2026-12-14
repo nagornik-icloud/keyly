@@ -41,6 +41,16 @@ public extension AccessibilityPermission {
         }
     }
 
+    /// Opens System Settings on the Input Monitoring section — the list to fix when macOS strips key
+    /// presses from a live tap (`EventTapGrant`).
+    static func openInputMonitoringSettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent") {
+            NSWorkspace.shared.open(url)
+        } else {
+            NSWorkspace.shared.open(URL(fileURLWithPath: "/System/Library/PreferencePanes/Security.prefPane"))
+        }
+    }
+
     /// Path to the current .app (if launched from an .app).
     static var appBundlePath: String? {
         Bundle.main.bundlePath

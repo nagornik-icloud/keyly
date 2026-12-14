@@ -29,7 +29,7 @@ struct ModuleTryOutSection: View {
         VStack(alignment: .leading, spacing: Theme.Space.s) {
             SectionLabel(text: "module.tryOut".loc)
             HStack(spacing: Theme.Space.s) {
-                TextField(placeholder, text: $input)
+                TextField(keylyPlaceholder: placeholder, text: $input)
                     .textFieldStyle(KeylyTextFieldStyle())
                 Button(isRunning ? "module.tryOut.running".loc : "module.tryOut.run".loc) {
                     run()
@@ -72,10 +72,10 @@ struct ModuleTryOutSection: View {
 
         switch kind {
         case .layout:
-            // Local and instant: conversion is a pure function, no network needed.
-            // `convert(_:)` detects the source layout itself — the same function that runs in
-            // other apps' fields, so the try-out shows the REAL result.
-            output = LayoutMapper.convert(text)
+            // Local and instant, no network. The same conversion the hotkey makes in other apps'
+            // fields — the chosen pair's table, the direction from the text — so the try-out shows
+            // the REAL result for any pair, not only "US ↔ Russian (Mac)".
+            output = TextSelector.converted(text)
         case .errorFix:
             isRunning = true
             output = ""

@@ -28,6 +28,10 @@ struct SettingsBundle: Codable, Equatable {
     /// A dictionary, not a typed struct: the set of keys changes all the time, and a rigid
     /// schema would force a `schemaVersion` bump for every new setting.
     var defaults: [String: String]
+    /// Module-to-key bindings (ids and model names, no key values). Only the automatic pre-import
+    /// backup carries them, so "Revert" restores them; an export never does — on another Mac
+    /// these ids point at nothing. Optional and additive: older files simply have none.
+    var keyBindings: KeyBindingsSnapshot? = nil
 
     enum ImportRefusal: Equatable {
         /// Schema is newer than this app knows.

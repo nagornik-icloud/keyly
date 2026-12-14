@@ -29,22 +29,27 @@ enum LiveWindowCapture {
     /// Strong reference to the snapshot controller (see `makeWindow`).
     private static var retainedHosting: NSViewController?
 
+    /// `KEYLY_LIVESHOT=--list` prints the screen keys, one `QA-SCREEN: <key>` line each, and quits —
+    /// how `scripts/qa-capture.sh` learns what to capture (`QAScreens.keys` is the one list).
+    static let listKey = "--list"
+
     static func run() async {
+        let key = ProcessInfo.processInfo.environment["KEYLY_LIVESHOT"] ?? "overview"
+        if key == listKey { printKeys() }
         let dir = QASnapshotExporter.outputDirectory()
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let key = ProcessInfo.processInfo.environment["KEYLY_LIVESHOT"] ?? "overview"
 
         // Permission gate BEFORE capture. `OnboardingView` puts a full-screen "grant access" overlay
-        // over the sidebar and detail when Accessibility/microphone aren't granted — and then all
-        // eight screens would capture THE SAME placeholder frame. The sidebar validator doesn't catch
+        // over the sidebar and detail when Accessibility isn't granted — and then every
+        // screen would capture THE SAME placeholder frame. The sidebar validator doesn't catch
         // it: the overlay is drawn on top, the strip stops being uniform, the frame looks "honest".
         // Exactly the silent failure that must not happen, so the refusal here is loud.
-        guard AccessibilityPermission.isTrusted, MicrophonePermission.isAuthorized else {
+        // (The microphone no longer raises the overlay — it is a Readiness row.)
+        guard AccessibilityPermission.isTrusted else {
             fail("""
-                 права не выданы (Accessibility: \(AccessibilityPermission.isTrusted), \
-                 микрофон: \(MicrophonePermission.isAuthorized)).
+                 права не выданы (Accessibility: \(AccessibilityPermission.isTrusted)).
                  Приложение показало бы оверлей «дайте доступ» вместо запрошенного экрана,
-                 и все восемь кадров оказались бы одной и той же заглушкой. Выдай права
+                 и все кадры экранов оказались бы одной и той же заглушкой. Выдай права
                  этому бинарю и повтори — снимать нечестный кадр нельзя.
                  """)
         }
@@ -57,6 +62,22 @@ enum LiveWindowCapture {
         case .ok(let id, let nav):
             await capture(id: id, nav: nav, into: dir)
         }
+    }
+
+    /// A key the registry lists but can't resolve would be skipped by the script as a failed
+    /// screen at best — refused here, before anything is captured.
+    private static func printKeys() -> Never {
+        let unknown = QAScreens.keys.filter {
+            if case .unknownKey = QAScreens.resolve($0) { return true }
+            return false
+        }
+        guard unknown.isEmpty else {
+            fail("в QAScreens.keys есть ключи без экрана: \(unknown.joined(separator: ", "))")
+        }
+        // Marked lines: whatever else the process prints at launch is not taken for a screen key.
+        let lines = QAScreens.keys.map { "QA-SCREEN: \($0)\n" }.joined()
+        FileHandle.standardOutput.write(lines.data(using: .utf8)!)
+        exit(0)
     }
 
     private static func capture(id: String, nav: NavItem, into dir: URL) async {
@@ -84,6 +105,11 @@ enum LiveWindowCapture {
         }
         validate(shot, id: id)
         write(shot.image, id: id, into: dir)
+        // `KEYLY_LIVESHOT_HOLD=<seconds>` keeps the window up after the frame, with the same demo
+        // data: a still frame can't show an open menu, so menus are driven live in that window.
+        if let hold = Double(ProcessInfo.processInfo.environment["KEYLY_LIVESHOT_HOLD"] ?? ""), hold > 0 {
+            try? await Task.sleep(nanoseconds: UInt64(hold * 1_000_000_000))
+        }
         NSApp.terminate(nil)
     }
 
@@ -120,6 +146,15 @@ enum LiveWindowCapture {
         // not sitting in the corner went unnoticed: the frame was honest about size and silent
         // about chrome. Anything attached to the TOP of the window is checked on a real launch.
         window.styleMask = [.titled, .closable, .miniaturizable, .resizable]
+        // `KEYLY_LIVESHOT_CHROME=1` — the product's own chrome, title bar strip included: the way
+        // to measure what hangs from the window's top (the close cross) without a person at the
+        // Mac. Written only with `KEYLY_LIVESHOT_KEEP_REJECTED=1` (the size gate expects the content
+        // without the strip), and the sidebar comes out black in it: its material is not drawn by
+        // `cacheDisplay` under a full-size content view. Measured with it: the cross at 7.5–24.5pt on
+        // both axes, the sidebar's top strip ending at ~66pt.
+        if ProcessInfo.processInfo.environment["KEYLY_LIVESHOT_CHROME"] == "1" {
+            window.styleMask.insert(.fullSizeContentView)
+        }
         window.title = ""
         window.isReleasedWhenClosed = false
         // Chrome like the real window (see applyWindowChrome in AppDelegate): without it the
@@ -194,22 +229,33 @@ enum LiveWindowCapture {
         }
         // Sidebar on the left — exactly what the old harness dropped.
         // A uniform strip = the sidebar wasn't captured; a verdict on such a frame is worthless.
-        if uniformColumn(shot.image, fromPt: 8, toPt: 200, scale: shot.scale) {
+        if uniformColumn(shot.image, fromPt: 8, toPt: 200, topPt: sidebarBandTop, scale: shot.scale) {
             fail("""
-                 кадр '\(id)': полоса сайдбара (8–200pt) ОДНОТОННА — сайдбар не попал в кадр.
+                 кадр '\(id)': полоса сайдбара (x 8–200pt, y \(sidebarBandTop)pt – 3/4 высоты) ОДНОТОННА — \
+                 сайдбар не попал в кадр.
                  Это тот самый дефект, из-за которого прошлый заход судил четверть интерфейса
                  вслепую. PNG не записан намеренно.
                  """)
         }
     }
 
-    private static func uniformColumn(_ image: CGImage, fromPt: Int, toPt: Int, scale: Int) -> Bool {
+    /// Top of the sampled sidebar band: the first row (`sidebarTopInset` + the list's 4pt padding).
+    ///
+    /// The band used to start at a quarter of the height (215pt). With sections by task the sidebar
+    /// is eight rows ending at ~286pt, so only the last two-three rows fell into it (26–31 colors
+    /// against a threshold of 12, measured on the overview, launcher and settings frames);
+    /// one row fewer and an honest frame would be rejected. From the first row the band sees all of
+    /// them (72–77 colors). It starts BELOW the close cross (centered at 14pt, 26pt target): the cross
+    /// is drawn by the window itself, and its anti-aliased circle alone could pass a sidebar-less frame.
+    private static let sidebarBandTop = Int(OnboardingView.sidebarTopInset) + 4
+
+    private static func uniformColumn(_ image: CGImage, fromPt: Int, toPt: Int, topPt: Int, scale: Int) -> Bool {
         guard let data = image.dataProvider?.data,
               let ptr = CFDataGetBytePtr(data) else { return false }
         let bpr = image.bytesPerRow
         let bpp = image.bitsPerPixel / 8
         var seen = Set<UInt32>()
-        var y = image.height / 4
+        var y = topPt * scale
         while y < image.height * 3 / 4 {
             var x = fromPt * scale
             while x < min(toPt * scale, image.width) {

@@ -242,6 +242,47 @@ struct TriggerModeTests {
         #expect(SnippetSearch.match(typed: "адресат", justTyped: "т", in: [s]) == nil)
     }
 
+    @Test("Триггер в КОНЦЕ чужого слова не стреляет: «кадр », «gmail »")
+    func noFireAtEndOfWord() {
+        let ru = snippet(["адр"], .afterSeparator)
+        #expect(SnippetSearch.match(typed: "кадр ", justTyped: " ", in: [ru]) == nil)
+        #expect(SnippetSearch.match(typed: "пишу мадр ", justTyped: " ", in: [ru]) == nil)
+        let en = snippet(["mail"], .afterSeparator)
+        #expect(SnippetSearch.match(typed: "gmail ", justTyped: " ", in: [en]) == nil)
+        // A digit glued in front is part of the word too.
+        #expect(SnippetSearch.match(typed: "2mail ", justTyped: " ", in: [en]) == nil)
+    }
+
+    @Test("Начало ввода, пробел и знак препинания перед триггером — граница слова")
+    func firesAtWordStart() {
+        let s = snippet(["адр"], .afterSeparator)
+        #expect(SnippetSearch.match(typed: "адр ", justTyped: " ", in: [s])?.trigger == "адр")
+        #expect(SnippetSearch.match(typed: "к адр ", justTyped: " ", in: [s])?.trigger == "адр")
+        #expect(SnippetSearch.match(typed: "(адр ", justTyped: " ", in: [s])?.trigger == "адр")
+        #expect(SnippetSearch.match(typed: "да,адр ", justTyped: " ", in: [s])?.trigger == "адр")
+    }
+
+    @Test("Триггер, который сам начинается со знака, границу задаёт сам")
+    func symbolTriggerMarksItsOwnStart() {
+        let s = snippet([";sig"], .afterSeparator)
+        #expect(SnippetSearch.match(typed: "end;sig ", justTyped: " ", in: [s])?.trigger == ";sig")
+    }
+
+    @Test("Длинный триггер у границы выигрывает, короткий в хвосте слова — нет")
+    func boundaryPicksTheWholeWordTrigger() {
+        // The short trigger is a suffix of the long one, not a prefix — such a pair can be saved.
+        let short = snippet(["адр"], .afterSeparator)
+        let long = snippet(["кадр"], .afterSeparator)
+        #expect(SnippetSearch.match(typed: "кадр ", justTyped: " ", in: [short, long])?.trigger == "кадр")
+        #expect(SnippetSearch.match(typed: "скадр ", justTyped: " ", in: [short, long]) == nil)
+    }
+
+    @Test("Режим «сразу» границу не проверяет — он про «@@»-сокращения")
+    func immediateIgnoresBoundary() {
+        let s = snippet(["@@em"], .immediate)
+        #expect(SnippetSearch.match(typed: "почта@@em", justTyped: "m", in: [s])?.trigger == "@@em")
+    }
+
     @Test("Enter и таб — тоже разделители")
     func newlineAndTabAreSeparators() {
         let s = snippet(["адр"], .afterSeparator)

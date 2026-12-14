@@ -40,6 +40,14 @@ enum SettingsKeys {
     /// Starter content has been laid out. A separate flag rather than an "is the list empty" check:
     /// otherwise deleted examples would come back on every launch.
     static let starterContentSeeded = "app.starterContentSeeded"
+    /// String: the version (CFBundleShortVersionString) of the previous launch, written by
+    /// `UpdatePermissionReminder` at start. A differing value means the app was updated, and macOS
+    /// may have dropped the permissions granted to the old build.
+    static let lastLaunchedVersion = "app.lastLaunchedVersion"
+    /// Bool: the layout switch has been tried at least once — a "First steps" item on Overview.
+    static let layoutTried = "onboarding.layoutTried"
+    /// Bool: the person hid the "First steps" card on Overview.
+    static let firstStepsHidden = "overview.firstSteps.hidden"
     static let snippets        = "snippets"
     /// Text post-processing level — ONE for the whole product (voice and typo fixing).
     /// Replaced the pair of toggles `voiceFormatParagraphs` + `voicePolishCorrections`,
@@ -54,6 +62,16 @@ enum SettingsKeys {
     /// Replaced the pair `voiceEngine` + `voiceRealtimeMode`, which described one axis
     /// but were two independent settings and conflicted.
     static let voiceRecognitionMode = "voiceToText.recognitionMode"
+    /// The method the person picked THEMSELVES. Differs from `voiceRecognitionMode` only while an
+    /// automatic switch is in effect (`VoiceModeReconciler`): it is what comes back once the
+    /// chosen method works again — otherwise replacing a key would leave dictation on the fallback.
+    static let voiceChosenRecognitionMode = "voiceToText.chosenRecognitionMode"
+    /// The last automatic switch of the method (`VoiceModeSwitchNote`, JSON) — what the voice screen
+    /// explains until the person picks a method by hand.
+    static let voiceModeSwitchNote = "voiceToText.modeSwitchNote"
+    /// A local model download is running. Survives a quit, so the next launch can say the
+    /// download didn't finish instead of quietly showing "not downloaded" (`LocalModelState.atLaunch`).
+    static let localModelDownloadInFlight = "voiceToText.localModelDownloadInFlight"
     /// UID of the selected microphone. Empty = system input. We store the UID, not the
     /// numeric AudioDeviceID: that one is reassigned every time the device is connected.
     static let voiceInputDeviceUID = "voiceToText.inputDeviceUID"
@@ -76,6 +94,13 @@ enum SettingsKeys {
     /// Leave dictated text on the clipboard after pasting (default on: if focus moved away,
     /// the text is not lost). Off — the clipboard is restored to what it held before.
     static let voiceKeepInClipboard = "voiceToText.keepInClipboard"
+
+    /// The Settings switch "Text field in Chrome, Slack, Figma": whether Chromium browsers and
+    /// Electron apps are asked to build their accessibility tree (`AXTreeWakeSetting`). On by default.
+    static let wakeAccessibilityTree = "caret.wakeAccessibilityTree"
+    /// What Keyly switched on in other apps, kept so a Keyly that was killed or crashed clears it
+    /// on the next run (`AXWakeLedger.Record`).
+    static let wakeOwnedFlags = "caret.wakeOwnedFlags"
 
     // Master on/off switch for built-in modules (on by default if no value is stored).
     static let layoutEnabled      = "module.layout.enabled"

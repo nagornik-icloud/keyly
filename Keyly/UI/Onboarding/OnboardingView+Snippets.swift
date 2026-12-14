@@ -9,14 +9,30 @@ extension OnboardingView {
     /// and comparing two snippets meant expanding both and losing sight of them. The snippet
     /// text is the main object of the screen, and it gets the full height, not 80pt inside an
     /// expanded card.
+    ///
+    /// The shared screen header sits above both panes: without it the screen started with a
+    /// pane title at the window edge, while every other one starts with a header card 24pt down.
+    /// No scroll view here, so the window's scroll margins do not apply — the 24pt is set here.
     var snippetsContent: some View {
-        HStack(spacing: 0) {
-            snippetListPane
-                .frame(width: 260)
-            Divider().overlay(Theme.Colors.border)
-            snippetEditorPane
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        VStack(alignment: .leading, spacing: Theme.Space.xl) {
+            KeylyScreenHeader(icon: "text.badge.plus",
+                              title: "sidebar.snippets".loc,
+                              subtitle: "snippets.subtitle".loc)
+                .keylyCard()
+            HStack(spacing: 0) {
+                snippetListPane
+                    .frame(width: 260)
+                Divider().overlay(Theme.Colors.border)
+                snippetEditorPane
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+            // The panes take what is left under the header and no more: their list scrolls. Without
+            // `minHeight: 0` they reported a minimum taller than the window (the header card
+            // pushed it over), and the window grew on this screen — past the bottom of a
+            // 13-inch display — and stayed tall on every other screen.
+            .frame(minHeight: 0, maxHeight: .infinity, alignment: .top)
         }
+        .padding(.top, Theme.Space.xl)
         .onAppear {
             // Do not reload from the store while editing is in progress.
             if expandedSnippetId == nil {
@@ -29,14 +45,22 @@ extension OnboardingView {
         }
     }
 
+    /// One header row height for both panes — the list's "+" target (26pt). Sized by their own
+    /// content the two headers differed by 6pt, so their middles stood 3pt apart and the line
+    /// broke into a step at the panes' seam.
+    static let snippetPaneHeaderHeight: CGFloat = 26
+
     // MARK: - Left pane: list
 
     private var snippetListPane: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: Theme.Space.s) {
-                Text("snippets.title".loc)
-                    .font(Theme.Typography.bodyEmphasis)
-                    .foregroundStyle(Theme.Colors.fg)
+                // How many, not the word "Snippets" again: the screen header right above already says it.
+                if !snippets.isEmpty {
+                    Text("sidebar.snippets.count".loc(snippets.count))
+                        .font(Theme.Typography.bodyEmphasis)
+                        .foregroundStyle(Theme.Colors.fg)
+                }
                 Spacer(minLength: 0)
                 Button {
                     let created = createSnippet()
@@ -46,9 +70,10 @@ extension OnboardingView {
                         .font(.system(size: 12, weight: .semibold))
                         .iconHitArea("snippets.add".loc)
                 }
-                .buttonStyle(.borderless)
+                .buttonStyle(.keylyBorderless)
                 .tint(Theme.Colors.accent)
             }
+            .frame(height: Self.snippetPaneHeaderHeight)
             .padding(.horizontal, Theme.Space.l)
             .padding(.vertical, Theme.Space.m)
 
@@ -78,7 +103,7 @@ extension OnboardingView {
                 }
                 .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.keylyPlain)
             .help("snippets.palette.help".loc)
             .padding(.horizontal, Theme.Space.l)
             .padding(.bottom, Theme.Space.m)
@@ -87,6 +112,7 @@ extension OnboardingView {
 
             if snippets.isEmpty {
                 emptyListState
+                Spacer(minLength: 0)
             } else {
                 ScrollView {
                     LazyVStack(spacing: 0) {
@@ -110,9 +136,86 @@ extension OnboardingView {
                     }
                 }
                 .scrollIndicators(.hidden)
+                // On the list, not on the window: the import row pinned below it must stay
+                // clear of the band.
+                .contentEdgeFade()
             }
+
+            textReplacementImport
         }
         .frame(maxHeight: .infinity, alignment: .top)
+    }
+
+    // MARK: - Import of macOS text replacements
+
+    /// Pinned under the list, only while macOS has replacements Keyly doesn't:
+    /// someone moving over shouldn't retype them by hand.
+    @ViewBuilder
+    private var textReplacementImport: some View {
+        let plan = TextReplacementImport.plan(systemTextReplacements, existing: snippets)
+        if !plan.toAdd.isEmpty {
+            Divider().overlay(Theme.Colors.border)
+            TextReplacementImportRow(count: plan.toAdd.count) { confirmTextReplacementImport() }
+        }
+    }
+
+    private var systemTextReplacements: [TextReplacementImport.Item] {
+        #if DEBUG
+        // Capture runs show a fixed neutral list: the real one is the user's own, and its
+        // size differs from Mac to Mac, so the frame would be neither private nor reproducible.
+        if DemoContent.isActive {
+            return [.init(shortcut: "omw", phrase: "On my way!"),
+                    .init(shortcut: "brb", phrase: "Be right back"),
+                    .init(shortcut: "tyvm", phrase: "Thank you very much!")]
+        }
+        #endif
+        return TextReplacementImport.systemItems()
+    }
+
+    /// Asks first: the import adds several snippets at once, and the person sees how many, what
+    /// is already there and what won't come over (with the reason) before anything changes.
+    /// "Bring over" is the default button: the action only adds, it never changes or deletes.
+    func confirmTextReplacementImport() {
+        let plan = TextReplacementImport.plan(systemTextReplacements, existing: snippets)
+        guard !plan.toAdd.isEmpty else { return }
+
+        var lines = ["snippets.import.body.new".loc(plan.toAdd.count)]
+        if plan.alreadyThere > 0 {
+            lines.append("snippets.import.body.already".loc(plan.alreadyThere))
+        }
+        if !plan.skipped.isEmpty {
+            // Five reasons at most: a list of forty would push the buttons off the screen.
+            var reasons = plan.skipped.prefix(5).map { skippedReasonText($0) }
+            if plan.skipped.count > 5 {
+                reasons.append("snippets.import.more".loc(plan.skipped.count - 5))
+            }
+            lines.append("snippets.import.body.skipped".loc(reasons.joined(separator: "; ")))
+        }
+
+        let alert = NSAlert()
+        alert.messageText = "snippets.import.title".loc
+        alert.informativeText = lines.joined(separator: "\n\n")
+        alert.addButton(withTitle: "snippets.import.confirm".loc)
+        alert.addButton(withTitle: "common.cancel".loc)
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+
+        let created = plan.toAdd.map { TextReplacementImport.snippet(for: $0) }
+        snippets.append(contentsOf: created)
+        persistSnippets()
+        // Open the first one brought over: the result is visible right away, not somewhere
+        // further down the list.
+        snippetQuery = ""
+        expandedSnippetId = created.first?.id
+    }
+
+    private func skippedReasonText(_ skipped: TextReplacementImport.Skipped) -> String {
+        let shortcut = skipped.item.shortcut
+        switch skipped.reason {
+        case .tooShort:           return "snippets.import.reason.tooShort".loc(shortcut)
+        case .hasSpace:           return "snippets.import.reason.hasSpace".loc(shortcut)
+        case .taken:              return "snippets.import.reason.taken".loc(shortcut)
+        case .overlaps(let other): return "snippets.import.reason.overlaps".loc(shortcut, other)
+        }
     }
 
     /// The current palette combo or the word "not assigned": if the user cleared the hotkey,
@@ -126,7 +229,7 @@ extension OnboardingView {
             Image(systemName: "magnifyingglass")
                 .font(.system(size: 12))
                 .foregroundStyle(Theme.Colors.fgDim)
-            TextField("snippets.search".loc, text: $snippetQuery)
+            TextField(keylyPlaceholder: "snippets.search".loc, text: $snippetQuery)
                 .textFieldStyle(.plain)
                 .font(Theme.Typography.body)
             if !snippetQuery.isEmpty {
@@ -136,7 +239,7 @@ extension OnboardingView {
                     Image(systemName: "xmark.circle.fill")
                         .foregroundStyle(Theme.Colors.fgDim)
                 }
-                .buttonStyle(.borderless)
+                .buttonStyle(.keylyBorderless)
             }
         }
         .padding(.horizontal, Theme.Space.m)
@@ -183,32 +286,23 @@ extension OnboardingView {
             Button {
                 expandedSnippetId = s.id
             } label: {
-                VStack(alignment: .leading, spacing: 1) {
+                VStack(alignment: .leading, spacing: 4) {
                     Text(collapsedLabel(for: s))
                         .font(.callout.weight(.medium))
                         .foregroundStyle(Theme.Colors.fg)
                         .lineLimit(1)
                         .truncationMode(.tail)
-                    HStack(spacing: 5) {
-                        if let line = triggerLine(for: s) {
-                            Text(line)
-                                .font(Theme.Typography.mono(10))
-                                .foregroundStyle(Theme.Colors.fgDim)
-                                .lineLimit(1)
-                        }
-                        if s.hotKey != nil {
-                            Image(systemName: "keyboard")
-                                .font(.system(size: 9))
-                                .foregroundStyle(Theme.Colors.fgDim)
-                                .help("snippets.row.hasHotkey".loc)
-                        }
+                    // Abbreviations and the shortcut as in the palette and the editor:
+                    // the shortcut itself, not a keyboard glyph a newcomer can't read.
+                    if hasCallLine(s) {
+                        SnippetCallLine(triggers: s.triggers, shortcut: s.hotKey?.description)
                     }
                 }
                 .opacity(s.isEnabled ? 1 : 0.45)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.keylyPlain)
             .accessibilityIdentifier("keyly.snippet.\(s.id).open")
 
             Toggle("", isOn: snippet.isEnabled)
@@ -216,6 +310,7 @@ extension OnboardingView {
                 .labelsHidden()
                 .controlSize(.small)
                 .help(s.isEnabled ? "snippets.row.toggleOn".loc : "snippets.row.toggleOff".loc)
+                .accessibilityLabel(s.displayTitle)
                 .accessibilityIdentifier("keyly.snippet.\(s.id).enabled")
                 .onChange(of: snippet.wrappedValue.isEnabled) { persistSnippets() }
         }
@@ -257,30 +352,31 @@ extension OnboardingView {
 
     // MARK: - Single snippet editor
 
-    /// "Document with a pinned bottom": the text takes the full height, the trigger block is
-    /// pinned at the bottom. The text is the main object of the screen and must not share its
-    /// height with settings touched once in a lifetime.
+    /// The text field as tall as its text, the settings right under it.
+    ///
+    /// It used to be "a document with a pinned bottom": the field took the whole height and the
+    /// abbreviations, shortcut and mode sat at the bottom edge. A one-line snippet showed ≈590pt
+    /// of empty field, and everything that makes a snippet work was far from its text, half under
+    /// the bottom edge fade. Now a short snippet is seen whole with its settings;
+    /// a long one grows the field until the settings would no longer fit, then scrolls inside it.
     private func snippetEditor(snippet: Binding<Snippet>) -> some View {
         let snippetId = snippet.wrappedValue.id
-        // The text field height is computed FROM THE AVAILABLE space, not taken from its own
-        // ideal. `TextEditor` reports upward a height for all possible text (measured:
-        // 1257pt), and the pane grew taller than the window: the trigger block slid below the
-        // bottom edge, and snapshot capture refused to take a frame one and a half screens tall.
-        // `GeometryReader` takes EXACTLY what is offered and asks for nothing more.
+        // The height stays PINNED to what the window offers: `TextEditor` reports upward a height
+        // for all possible text (measured: 1257pt), and without the pin the pane grew taller than
+        // the window. `GeometryReader` takes exactly what is offered and asks for nothing more.
         return GeometryReader { geo in
             VStack(alignment: .leading, spacing: 0) {
                 editorHeader(snippet: snippet)
                 Divider().overlay(Theme.Colors.border)
-                placeholderChips(snippet: snippet)
-                contentEditor(snippet: snippet)
-                    .frame(maxHeight: .infinity)
-                Divider().overlay(Theme.Colors.border)
-                triggerFooter(snippet: snippet, snippetId: snippetId)
+                // Chips and text are one view: a chip inserts at the text's caret.
+                SnippetContentEditor(content: snippet.content)
+                    // First call on the height: the field may take all that the settings below
+                    // don't need, and no more than its text needs (it measures that itself).
+                    .layoutPriority(1)
+                triggerSettings(snippet: snippet, snippetId: snippetId)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 0)
             }
-            // Height is PINNED to the available space. Without it `TextEditor` reports upward a
-            // height for all possible text (measured: 1257pt), the pane grows taller than the
-            // window, and the trigger block slides below the bottom edge. `GeometryReader` takes
-            // exactly what is offered, and the text field takes the rest.
             .frame(width: geo.size.width, height: geo.size.height, alignment: .top)
         }
         .onChange(of: snippet.wrappedValue) { persistSnippets() }
@@ -291,7 +387,7 @@ extension OnboardingView {
         return HStack(spacing: Theme.Space.m) {
             // The name is optional, so this is an unlabeled field with a placeholder,
             // not a required form row.
-            TextField("snippets.editor.namePlaceholder".loc, text: Binding(
+            TextField(keylyPlaceholder: "snippets.editor.namePlaceholder".loc, text: Binding(
                 get: { snippet.wrappedValue.name ?? "" },
                 set: { snippet.wrappedValue.name = $0.isEmpty ? nil : $0 }
             ))
@@ -304,6 +400,7 @@ extension OnboardingView {
                 .labelsHidden()
                 .controlSize(.small)
                 .help(s.isEnabled ? "snippets.row.toggleOn".loc : "snippets.row.toggleOff".loc)
+                .accessibilityLabel(s.displayTitle)
 
             Menu {
                 Button("snippets.menu.duplicate".loc) { duplicateSnippet(id: s.id) }
@@ -319,56 +416,14 @@ extension OnboardingView {
             .menuIndicator(.hidden)
             .frame(width: 24)
         }
+        .frame(height: Self.snippetPaneHeaderHeight)
         .padding(.horizontal, Theme.Space.l)
         .padding(.vertical, Theme.Space.m)
     }
 
-    /// Placeholder chip buttons ABOVE the text field.
-    private func placeholderChips(snippet: Binding<Snippet>) -> some View {
-        HStack(spacing: 6) {
-            ForEach(SnippetPlaceholders.Token.allCases, id: \.rawValue) { token in
-                let spelling = SnippetPlaceholders.Token.preferred(
-                    token, language: Locale.preferredLanguages.first ?? "en")
-                Button {
-                    snippet.wrappedValue.content += spelling
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: token.icon).font(.system(size: 9))
-                        Text(token.titleKey.loc).font(Theme.Typography.mono(10))
-                    }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(Capsule().fill(Theme.Colors.surfaceHover))
-                    .foregroundStyle(Theme.Colors.fgMuted)
-                }
-                .buttonStyle(.plain)
-                .help("snippets.placeholder.hint".loc(spelling))
-            }
-            Spacer(minLength: 0)
-        }
-        .padding(.horizontal, Theme.Space.l)
-        .padding(.top, Theme.Space.m)
-        .padding(.bottom, Theme.Space.s)
-    }
-
-    private func contentEditor(snippet: Binding<Snippet>) -> some View {
-        TextEditor(text: snippet.content)
-            .font(Theme.Typography.body)
-            .scrollContentBackground(.hidden)
-            .padding(Theme.Space.s)
-            .background(
-                RoundedRectangle(cornerRadius: Theme.Radius.md, style: .continuous)
-                    .fill(Theme.Colors.surfaceHover)
-                    .overlay(RoundedRectangle(cornerRadius: Theme.Radius.md, style: .continuous)
-                        .stroke(Theme.Colors.border, lineWidth: 1))
-            )
-            .padding(.horizontal, Theme.Space.l)
-            .padding(.bottom, Theme.Space.m)
-            .frame(maxWidth: .infinity)
-    }
-
-    /// Pinned bottom "trigger" block: triggers, timing and hotkey.
-    private func triggerFooter(snippet: Binding<Snippet>, snippetId: UUID) -> some View {
+    /// How the snippet is called, right under its text: abbreviations, shortcut, and the firing
+    /// moment folded under "Details".
+    private func triggerSettings(snippet: Binding<Snippet>, snippetId: UUID) -> some View {
         VStack(alignment: .leading, spacing: Theme.Space.m) {
             HStack(alignment: .top, spacing: Theme.Space.l) {
                 VStack(alignment: .leading, spacing: Theme.Space.s) {
@@ -394,15 +449,15 @@ extension OnboardingView {
                         get: { snippet.wrappedValue.hotKey },
                         ignoringSnippetId: snippetId,
                         assign: { combo in snippet.wrappedValue.hotKey = combo }
-                    ), width: KeylyHotKeyField.Size.inRow,
+                    ),
                        conflict: hotKeyConflictBanner(HotKeyFieldID.snippet(snippetId)),
                        fieldID: HotKeyFieldID.snippet(snippetId),
-                       // As on the launcher: without `onClear` there was no clear button, and an assigned
-                       // hotkey could only be removed by clicking the field and pressing Esc, which is documented nowhere.
+                       // As on the launcher: without `onClear` there was no "Remove" item, and an
+                       // assigned hotkey could only be removed from the keyboard, which is documented nowhere.
                        onClear: { snippet.wrappedValue.hotKey = nil },
-                       // The message is placed by the FOOTER, not the column: inside the column it
-                       // stretched it to its 360pt and took 120pt away from the trigger field
-                       // (measured on a pair of snippet-footer-* frames).
+                       // The message is placed under the whole row, not in the column: inside the
+                       // column it stretched it to its width and took 120pt away from the
+                       // abbreviation field (measured on a former pair of probe frames).
                        rendersBareKeyNotice: false)
                 }
             }
@@ -431,49 +486,18 @@ extension OnboardingView {
                     .fixedSize(horizontal: false, vertical: true)
             }
 
-            // Firing moment is PER snippet. "@@email" naturally fires immediately,
-            // "address" only once the word is complete: otherwise it would fire inside
-            // "addressee".
-            //
-            // Segments, not a pair of captioned cards: the cards needed ~280pt in a block
-            // that is PINNED TO THE BOTTOM, and took it from the text — the main object of
-            // the screen. The explanation remains, as one line under the selected mode.
+            // Firing moment is PER snippet ("@@email" right away, "address" only once the word
+            // is complete), but the default suits almost everyone: folded under "Details", with
+            // the current mode named on the folded header.
             if !snippet.wrappedValue.triggers.isEmpty {
-                VStack(alignment: .leading, spacing: 4) {
-                    // Our own `KeylySegmented`, not the system `Picker(.segmented)`.
-                    //
-                    // Measured: in the system one the selected segment was #3B3B3B on
-                    // #1F1F1F — a delta of 28 versus 214 for our component on the neighboring screen.
-                    // So on this screen you simply could NOT SEE which trigger mode was on,
-                    // although exactly this choice decides whether the snippet fires inside a word.
-                    // Plus the same control looked two different ways across the app.
-                    KeylySegmented(
-                        selection: Binding(
-                            get: { snippet.wrappedValue.triggerMode },
-                            set: { snippet.wrappedValue.triggerMode = $0; persistSnippets() }
-                        ),
-                        options: [(.afterSeparator, "snippets.mode.afterSeparator".loc),
-                                  (.immediate, "snippets.mode.immediate".loc)]
-                    )
-                    // FULL column width, like the other footer controls.
-                    //
-                    // With a fixed 360pt the footer's right edge was a staircase: the hint
-                    // reached 1967, the row with ✕ 1916, the segmented control 1762 — a 102pt spread. On
-                    // the neighboring screen the same control spans the full width; the same
-                    // element must not be stretched in one place and hugging its content in another.
-                    .frame(maxWidth: .infinity, alignment: .leading)
-
-                    Text(snippet.wrappedValue.triggerMode == .afterSeparator
-                         ? "snippets.mode.afterSeparator.hint".loc
-                         : "snippets.mode.immediate.hint".loc)
-                        .font(Theme.Typography.caption)
-                        .foregroundStyle(Theme.Colors.fgMuted)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
+                SnippetTriggerModeSection(mode: snippet.triggerMode)
             }
         }
-        .padding(Theme.Space.l)
-        .background(Theme.Colors.surface)
+        // Part of the document, not a band of its own: the settings follow the text, so they
+        // share its background and left edge.
+        .padding(.horizontal, Theme.Space.l)
+        .padding(.top, Theme.Space.xs)
+        .padding(.bottom, Theme.Space.l)
     }
 
     /// Trigger problems of THIS snippet: conflicts with others and violations of the
@@ -512,10 +536,9 @@ extension OnboardingView {
     /// quotes) read as empty space.
     private func collapsedLabel(for s: Snippet) -> String { s.displayTitle.loc }
 
-    /// Triggers on the second line, small mono. Empty → no line at all, not "(empty)".
-    private func triggerLine(for s: Snippet) -> String? {
-        let triggers = s.triggers.filter { !$0.isEmpty }
-        return triggers.isEmpty ? nil : triggers.joined(separator: " · ")
+    /// Whether the row has a second line. Nothing to call it by → no line at all, not "(empty)".
+    private func hasCallLine(_ s: Snippet) -> Bool {
+        s.hotKey != nil || s.triggers.contains { !$0.isEmpty }
     }
 
     // MARK: - Actions

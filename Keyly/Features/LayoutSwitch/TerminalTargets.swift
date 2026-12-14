@@ -1,4 +1,4 @@
-import AppKit
+import Foundation
 
 /// Terminals need a SEPARATE text replacement strategy.
 ///
@@ -26,9 +26,12 @@ enum TerminalTargets {
         "com.mitchellh.ghostty",
     ]
 
-    static func isFrontmostTerminal() -> Bool {
-        guard let id = NSWorkspace.shared.frontmostApplication?.bundleIdentifier else { return false }
-        return bundleIds.contains(id)
+    /// By the app that holds the KEYBOARD FOCUS, not the frontmost app: Spotlight opened over a
+    /// terminal takes the keyboard while Terminal stays frontmost — and retyping there by the
+    /// terminal path would be wrong.
+    static func isTerminal(bundleID: String?) -> Bool {
+        guard let bundleID else { return false }
+        return bundleIds.contains(bundleID)
     }
 
     /// The last typed word — the one left of the cursor.

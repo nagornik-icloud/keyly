@@ -22,6 +22,24 @@ struct Snippet: Identifiable, Codable, Equatable {
         case immediate
 
         static let separators: Set<Character> = [" ", "\t", "\n", "\r"]
+
+        /// How the swallowed separator is given back after the insertion.
+        enum SeparatorReplay: Equatable {
+            case text(String)
+            case returnKey
+            case tabKey
+        }
+
+        /// Enter and Tab go back as the KEY, not as typed text: a "\r" typed as text is not an
+        /// Enter press to a chat, a form or a terminal (the message is not sent, the command not
+        /// run), and a typed "\t" lands as a tab character where Tab moves to the next field.
+        static func replay(for separator: Character) -> SeparatorReplay {
+            switch separator {
+            case "\r", "\n": return .returnKey
+            case "\t":       return .tabKey
+            default:         return .text(String(separator))
+            }
+        }
     }
 
     enum CodingKeys: String, CodingKey {

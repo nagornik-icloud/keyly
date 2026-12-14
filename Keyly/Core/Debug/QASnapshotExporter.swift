@@ -25,6 +25,7 @@ enum QASnapshotExporter {
 
         let entries = QACatalog.entries
         var written: [String] = []
+        var tooTall: [String] = []
         for entry in entries {
             if let url = render(entry, into: outDir) {
                 written.append(entry.id)
@@ -32,13 +33,42 @@ enum QASnapshotExporter {
             } else {
                 err("FAILED \(entry.id)")
             }
+            if let fit = entry.fit, !fits(entry, fit) { tooTall.append(entry.id) }
         }
 
         let manifest = written.joined(separator: "\n") + "\n"
         try? manifest.write(to: outDir.appendingPathComponent("MANIFEST.txt"),
                             atomically: true, encoding: .utf8)
         log("done: \(written.count)/\(entries.count) → \(outDir.path)")
+        if !tooTall.isEmpty {
+            // A non-zero exit, not a log line: `qa-capture.sh` stops on it, and a run that only
+            // printed would be read as a passed capture.
+            err("ВЫШЕ ОКНА: \(tooTall.joined(separator: ", ")) — шаг не помещается в окно, низ срезан")
+            exit(1)
+        }
         NSApp.terminate(nil)
+    }
+
+    /// Whether the content fits its fixed window. Measured on the content with its height left
+    /// free: in the window-sized frame an overflow does not show as a taller picture — the header
+    /// gets squeezed off the top instead, so the frame itself can't tell.
+    private static func fits(_ entry: QACatalogEntry, _ fit: QAFitCheck) -> Bool {
+        let renderer = ImageRenderer(content: fit.natural.environment(\.colorScheme, .dark))
+        // 2x, as the frames: half-point heights (a 4.5pt margin) survive the rounding to pixels.
+        renderer.scale = 2
+        guard let image = renderer.cgImage else {
+            err("\(entry.id): высоту не измерить — проверка окна НЕ СОСТОЯЛАСЬ")
+            return false
+        }
+        let needed = CGFloat(image.height) / renderer.scale
+        let room = fit.windowHeight - needed
+        let pt = { (value: CGFloat) in String(format: "%.1f", value) }
+        log("\(entry.id): нужно \(pt(needed)) pt из \(pt(fit.windowHeight)), запас \(pt(room)) pt")
+        if room < 0 {
+            err("\(entry.id): нужно \(pt(needed)) pt, окно \(pt(fit.windowHeight)) pt — выше на \(pt(-room)) pt")
+            return false
+        }
+        return true
     }
 
     /// Where to write: `KEYLY_QA_OUT` (set by `scripts/qa-capture.sh`), otherwise `.qa-shots`

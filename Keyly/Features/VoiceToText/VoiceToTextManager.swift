@@ -28,11 +28,21 @@ protocol VoiceRecordingOverlayPresenting: AnyObject {
 @MainActor
 protocol VoiceErrorToastPresenting: AnyObject {
     func showVoiceErrorToast(message: String)
+    /// A voice failure whose fix place is known — a click opens it (`FixPlace`).
+    func showVoiceErrorToast(message: String, fix: FixPlace)
     /// A toast with its OWN action. The generic handler opens Keyly settings, but a busy
     /// microphone is fixed in the system sound settings — sending the user to the wrong
     /// place is worse than not sending them anywhere.
     func showVoiceErrorToast(message: String, actionTitle: String, action: @escaping () -> Void)
-    func showVoiceInfoToast(message: String)
+    /// `kind` picks the status color from the one table of badges and toasts: `.progress` for
+    /// "working on it" (another key is being tried, the model is downloading), `.info` for news.
+    func showVoiceInfoToast(message: String, kind: BadgeView.Kind)
+}
+
+extension VoiceErrorToastPresenting {
+    func showVoiceInfoToast(message: String) {
+        showVoiceInfoToast(message: message, kind: .info)
+    }
 }
 
 /// Coordinates recording, transcription and inserting the result.
@@ -45,9 +55,15 @@ final class VoiceToTextManager: NSObject {
     weak var overlayPresenter: VoiceRecordingOverlayPresenting?
     weak var realtimeIndicatorPresenter: RealtimeIndicatorPresenting?
     weak var badgePresenter: BadgePresenting?
+    /// "Needs an API key" — the shared toast whose click opens the key sheet on the voice screen.
+    /// Voice used to raise a modal `NSAlert` here (in the middle of typing in another app, taking
+    /// the focus) or a badge with no way out, while every other feature already had the toast.
+    weak var missingKeyPresenter: MissingKeyPresenting?
     weak var errorToastPresenter: VoiceErrorToastPresenting? {
         didSet { transcriptionService.errorToastPresenter = errorToastPresenter }
     }
+    /// Where a click on a local model toast leads: the voice screen, where the model row lives.
+    var onOpenVoiceScreen: (() -> Void)?
 
     private let recorder = VoiceRecorder()
     private let transcriptionService = TranscriptionService()
@@ -56,9 +72,16 @@ final class VoiceToTextManager: NSObject {
     private var recordingTimer: Timer?
     private var focusSnapshot: FocusSnapshot?
     private var realtimeSession: RealtimeVoiceSession?
-    /// What we have already "typed" into the active field in realtime mode — we need to know
-    /// how many backspaces to send before replacing it with the final formatted text.
-    private var realtimeTypedText: String = ""
+    /// What live dictation typed into the start field and what it could not (the cursor left).
+    /// Backspace counts come from `typed`; after the cursor leaves, the field is never edited again.
+    private var liveLedger = LiveTypingLedger()
+    /// Live typing already fell back to "insert all at once" and said so in this session. The
+    /// fallback used to be silent: a broken live stream went unnoticed until someone happened to
+    /// notice it. Once per session, not on every dictation: if the stream
+    /// stays broken, a toast after each phrase would be noise; every fallback is still logged.
+    private var liveFallbackAnnounced = false
+    /// A press is waiting for the Keychain read (`waitForKeysThenStart`).
+    private var startWaitsForKeys = false
 
     /// Background polish task: after dictation stops, names/terms are fixed in the background.
     private var polishTask: Task<Void, Never>?
@@ -68,7 +91,9 @@ final class VoiceToTextManager: NSObject {
         let element: AXUIElement
     }
 
-    override private init() {}
+    override private init() {
+        super.init()
+    }
 
     // MARK: - Public
 
@@ -79,22 +104,24 @@ final class VoiceToTextManager: NSObject {
     func startSession() {
         if isTranscribing { return }
         // Pressing the hotkey again during an active session means stop.
-        if recorder.isRecording {
-            Task { await stopAndTranscribe() }
-            return
-        }
-        if realtimeSession != nil {
-            Task { await stopRealtimeAndPaste() }
+        if stopRunningSession() { return }
+        // A method that stopped working (key deleted, key swapped for a non-OpenAI one) is switched
+        // to a working one HERE too, before the refusal check reads it: the observer reacts with a
+        // short delay, and the hotkey may come first.
+        VoiceModeReconciler.shared.reconcile()
+        // A cloud method pressed right after launch, before the Keychain answered: the key list is
+        // "not read", and the refusal below would call that "no key". Wait for the read a moment
+        // and press again; a second press meanwhile drops the wait.
+        if recognitionMode != .onDevice, APIKeyStore.shared.keysLoading {
+            waitForKeysThenStart()
             return
         }
         // Refuse BEFORE recording, not after. The user used to learn the reason only after
         // speaking the phrase: recording ran, the microphone was on, and only at recognition
         // did it turn out the model wasn't downloaded. What is known in advance must be
         // checked in advance.
-        if let badge = refusalBeforeRecording() {
-            // An empty string means refusal WITHOUT a message: the user just pressed "Cancel"
-            // themselves, there is no need to repeat that with a badge.
-            if !badge.isEmpty { badgePresenter?.showBadge(badge, kind: .warning) }
+        if let refusal = refusalBeforeRecording() {
+            if case .badge(let message) = refusal { badgePresenter?.showBadge(message) }
             return
         }
 
@@ -120,45 +147,49 @@ final class VoiceToTextManager: NSObject {
         }
     }
 
-    /// What to do after the user answers "no model: download or use the cloud?".
-    ///
-    /// The method used to return nothing, and the caller continued recording on ANY outcome —
-    /// including "Cancel". This reproduced the bug exactly: "Cancel" → 18 seconds of speech →
-    /// "local model not downloaded".
-    enum ModelMissingAnswer {
-        /// Allowed the cloud — recording may proceed.
-        case proceed
-        /// Started the download — nothing to record with yet.
-        case startedDownload
-        /// Cancelled.
-        case cancelled
+    /// Ends a running dictation and inserts what was said — the second press.
+    /// Returns whether there was one to end.
+    private func stopRunningSession() -> Bool {
+        if recorder.isRecording {
+            Task { await stopAndTranscribe() }
+            return true
+        }
+        if realtimeSession != nil {
+            Task { await stopRealtimeAndPaste() }
+            return true
+        }
+        return false
     }
 
-    /// One question for the lifetime of the installation: download the model or work in the cloud.
-    /// "Cancel" remembers nothing — the user may have pressed the hotkey by accident.
-    private func askModelMissingChoice() -> ModelMissingAnswer {
-        let alert = NSAlert()
-        alert.messageText = "voice.modelMissing.title".loc
-        alert.informativeText = "voice.modelMissing.body".loc
-        alert.addButton(withTitle: "voice.modelMissing.download".loc)
-        alert.addButton(withTitle: "voice.modelMissing.cloud".loc)
-        alert.addButton(withTitle: "common.cancel".loc)
-        // Keyly lives in the menu bar and keeps no window in front. Without explicit activation
-        // `runModal` draws the dialog BEHIND another app's window: the user presses the hotkey in an
-        // email and sees… nothing, while the main thread sits in the modal loop — the module is dead,
-        // and there is no way out (observed: an empty screen and a blocked main thread).
-        NSApp.activate(ignoringOtherApps: true)
-        switch alert.runModal() {
-        case .alertFirstButtonReturn:
-            ModelMissingChoice.stored = .download
-            Task { await LocalTranscriber.shared.prepare() }
-            return .startedDownload
-        case .alertSecondButtonReturn:
-            ModelMissingChoice.stored = .useCloud
-            return .proceed
-        default:
-            return .cancelled
+    /// The press waits up to two seconds for the Keychain read, then records — or says the keys are
+    /// still loading. It never records later than that: someone typing the Keychain password would
+    /// find the microphone on long after they pressed.
+    private func waitForKeysThenStart() {
+        guard !startWaitsForKeys else {
+            startWaitsForKeys = false
+            return
         }
+        startWaitsForKeys = true
+        Task { [weak self] in
+            let ready = await APIKeyStore.shared.keysReady()
+            guard let self, self.startWaitsForKeys else { return }
+            self.startWaitsForKeys = false
+            if ready {
+                self.startSession()
+            } else {
+                Log.warn(.voice, "VoiceToText: запись не начата — связка ключей ещё читается")
+                self.badgePresenter?.showBadge(BadgeText.keysLoading)
+            }
+        }
+    }
+
+    /// Why a press does not record.
+    private enum PressRefusal {
+        /// Say it with this badge.
+        case badge(BadgeMessage)
+        /// Already told another way (a toast with the longer message) — a badge on top would say
+        /// it twice.
+        case told
     }
 
     /// Why recording must NOT start. `nil` means it may.
@@ -166,86 +197,65 @@ final class VoiceToTextManager: NSObject {
     /// Checks what is known BEFORE the first word: whether the local model is downloaded, whether
     /// a download is in progress, whether cloud mode has a key. None of this changes during
     /// recording, and finding out afterwards wastes the user's time.
-    private func refusalBeforeRecording() -> String? {
+    private func refusalBeforeRecording() -> PressRefusal? {
         let hasKey = APIKeyStore.shared.entry(
             for: APIKeyStore.shared.currentSelection(for: .voiceToText)) != nil
 
         switch recognitionMode {
         case .onDevice:
-            // Files on disk = nothing to refuse for: `transcribe` loads the model into memory
-            // itself. Without this branch a user with a downloaded model was asked after every
-            // launch "no model, download or use the cloud?" — and answering "cloud" quietly sent
-            // their speech out forever.
-            //
-            // BUT not when loading the model was already tried and failed: after a failure a
-            // 60-second cooldown applies, `prepare()` doesn't even retry in that window, and the
-            // recording is guaranteed to end in a refusal. Letting it through would bring back
-            // exactly the class this fixes — "told after a long recording", only for a broken
-            // model instead of a missing one.
-            if case .failed = LocalTranscriber.shared.state {
-                Log.warn(.voice, "VoiceToText: запись не начата — модель на диске есть, но подняться не смогла")
-                return BadgeText.localModelFailed
-            }
-            if LocalTranscriber.isDownloadedOnDisk { return nil }
-            switch LocalTranscriber.shared.state {
-            case .ready:
-                return nil
-            case .downloading(let progress):
-                let percent = Int((progress * 100).rounded())
-                Log.warn(.voice, "VoiceToText: запись не начата — модель качается, \(percent)%")
-                return "badge.localModelDownloading".loc(percent)
-            default:
-                // Ask once what the user wants and remember the answer: the hotkey is pressed
-                // dozens of times a day, and a dialog on every press would turn the feature
-                // into an interrogation.
-                switch ModelMissingChoice.action(modelReady: false, hasKey: hasKey,
-                                                 stored: ModelMissingChoice.stored) {
-                case .cloud:
-                    return nil   // the user allowed the cloud — proceed without asking
-                case .ask:
-                    Log.info(.voice, "VoiceToText: модель не скачана, спрашиваем один раз")
-                    // The answer DECIDES whether to start recording. This used to be an
-                    // unconditional `return nil` ("the dialog will decide what to do next") — and
-                    // after "Cancel" or "Download" the product still started recording and refused
-                    // only after the spoken phrase: "Cancel" → 18 seconds of speech → "local model
-                    // not downloaded".
-                    switch askModelMissingChoice() {
-                    case .proceed:
-                        return nil
-                    case .startedDownload:
-                        Log.info(.voice, "VoiceToText: запись не начата — только что запущено скачивание модели")
-                        return "badge.localModelDownloading".loc(0)
-                    case .cancelled:
-                        // Silently: the user just pressed "Cancel" themselves, telling them the
-                        // same thing is noise. Nothing was recorded, nothing to lose.
-                        Log.info(.voice, "VoiceToText: запись не начата — человек отменил диалог")
-                        return ""
-                    }
-                case .refuse, .useLocal:
-                    Log.warn(.voice, "VoiceToText: запись не начата — локальная модель не скачана")
-                    return hasKey ? BadgeText.localModelMissing : BadgeText.localModelOrKey
-                }
-            }
+            // Local was chosen, so speech stays local. No model —
+            // say so and download it; the recording never goes to the cloud instead. The default
+            // method counts as chosen too: the press downloads, and the wizard's "Model" step
+            // tells a newcomer before the first press.
+            return localModelRefusal()
         case .cloudBatch, .cloudLive:
             guard hasKey else {
                 Log.warn(.voice, "VoiceToText: запись не начата — нет ключа для облачного режима")
-                return BadgeText.voiceNeedsKey
+                presentMissingKey()
+                return .told
             }
             // No network — refuse BEFORE recording. Recording half a minute of speech and
             // reporting the network only at recognition means losing what was said.
             guard !NetworkReachability.shared.isDefinitelyOffline else {
                 Log.warn(.voice, "VoiceToText: запись не начата — сети нет")
-                return BadgeText.offline
+                return .badge(BadgeText.offline)
             }
             return nil
+        }
+    }
+
+    /// The local model on a press: record, or start the download and tell — at once, without
+    /// waiting for it and without the operation lock, so the hotkey answers within a second and
+    /// layout switching and typo fixing keep working during a half-gigabyte download.
+    ///
+    /// Returns the badge, `.told` when the message already went out as a toast, `nil` to record.
+    private func localModelRefusal() -> PressRefusal? {
+        let outcome = LocalTranscriber.shared.startDownload(.hotkey)
+        // `.retryFromDisk` records: the model is being raised from disk once more, and recognition
+        // waits for it.
+        if outcome != .proceed && outcome != .retryFromDisk {
+            Log.warn(.voice, "VoiceToText: запись не начата — локальная модель: \(outcome)")
+        }
+        switch LocalModelWording.notice(for: outcome) {
+        case .none:
+            return nil
+        case .badge:
+            return BadgeText.localModel(outcome).map { .badge($0) }
+        case .infoToast(let line):
+            errorToastPresenter?.showVoiceInfoToast(message: line.text, kind: .progress)
+            return .told
+        case .errorToast(let line):
+            errorToastPresenter?.showVoiceErrorToast(message: line.text, actionTitle: "toast.openVoice".loc) { [weak self] in
+                self?.onOpenVoiceScreen?()
+            }
+            return .told
         }
     }
 
     // MARK: - Path selection
 
     private var recognitionMode: VoiceRecognitionMode {
-        VoiceRecognitionMode(rawValue: UserDefaults.standard.string(forKey: SettingsKeys.voiceRecognitionMode) ?? "")
-            ?? .default
+        VoiceRecognitionMode.resolved(stored: UserDefaults.standard.string(forKey: SettingsKeys.voiceRecognitionMode))
     }
 
     /// Whether live typing is ACTUALLY possible. The screen doesn't allow an incompatible
@@ -259,13 +269,9 @@ final class VoiceToTextManager: NSObject {
             Log.warn(.voice, "VoiceToText: живая печать выбрана, но ключ не подходит — пакетный режим")
             return false
         }
-        // Check the RECOGNITION model, not the one selected in the picker: the picker now holds
-        // the text post-processing model, and its name has nothing to do with streaming
-        // recognition.
-        guard !VoiceRecognitionMode.modelsWithoutLive.contains(TranscriptionModelCatalog.selectedOpenAI) else {
-            Log.warn(.voice, "VoiceToText: модель распознавания не умеет живую печать — пакетный режим")
-            return false
-        }
+        // No check of the stored recognition model: it is the FILE model, and the stream goes with
+        // its own (`RecognitionModelPlan`). A stored `whisper-1` used to switch live typing off
+        // here although it never reached the stream.
         return true
     }
 
@@ -283,7 +289,7 @@ final class VoiceToTextManager: NSObject {
                 case .lost:
                     // There WAS input and it dropped: what was recorded before is worth transcribing.
                     Log.warn(.voice, "VoiceToText: вход пропал — останавливаем запись")
-                    self.badgePresenter?.showBadge(BadgeText.inputLost, kind: .warning)
+                    self.badgePresenter?.showBadge(BadgeText.inputLost)
                     Task { await self.stopAndTranscribe() }
                 case .neverStarted:
                     // There was NO sound at all. Nothing to transcribe here, and it must not be sent
@@ -292,7 +298,7 @@ final class VoiceToTextManager: NSObject {
                     // Paid for with their money and a corrupted text.
                     Log.error(.voice, "VoiceToText: система не дала звук — запись отменена, "
                                       + "в облако НИЧЕГО не отправлено")
-                    self.badgePresenter?.showBadge(BadgeText.micNoSignal, kind: .warning)
+                    self.badgePresenter?.showBadge(BadgeText.micNoSignal)
                     self.cancelRecordingSession()
                     // Open settings ONCE per session: otherwise every hotkey press would steal
                     // focus and cover the badge that was just shown.
@@ -327,7 +333,7 @@ final class VoiceToTextManager: NSObject {
                 // wouldn't be read.
                 MicrophonePermission.ensurePermission(prompt: true)
             case VoiceRecorder.StartFailure.notPermitted:
-                badgePresenter?.showBadge(BadgeText.micDenied, kind: .warning)
+                badgePresenter?.showBadge(BadgeText.micDenied)
                 // Open settings ONCE per denial session. Otherwise every hotkey press would
                 // steal focus into the system window — and also cover the badge that was just
                 // shown, so the user wouldn't have time to read it.
@@ -345,7 +351,7 @@ final class VoiceToTextManager: NSObject {
                     action: { MicrophonePermission.openSoundSettings() }
                 )
             default:
-                badgePresenter?.showBadge(BadgeText.recordFailed, kind: .warning)
+                badgePresenter?.showBadge(BadgeText.recordFailed)
             }
         }
     }
@@ -354,20 +360,28 @@ final class VoiceToTextManager: NSObject {
         let store = APIKeyStore.shared
         let sel = store.currentSelection(for: .voiceToText)
         guard let entry = store.entry(for: sel) else {
-            errorToastPresenter?.showVoiceErrorToast(message: "voice.err.noOpenAIKey".loc)
+            presentMissingKey()
             stopTimer()
             startDate = nil
             releaseOperation()
             return
         }
-        // Recognition is always done by the transcription model. The picker holds the
-        // text POST-PROCESSING model, and it must not be sent for recognition.
-        let model = TranscriptionModelCatalog.selectedOpenAI
+        // A Claude key saved under OpenAI never goes to the realtime endpoint (see `ensureKeyBelongs`).
+        do { try entry.provider.ensureKeyBelongs(entry.value) } catch {
+            showRecognitionError(error)
+            stopTimer()
+            startDate = nil
+            releaseOperation()
+            return
+        }
+        // The model that really types while speaking — the same one the screen names and prices
+        // (`RecognitionModelPlan`). The stored file model never goes into the stream.
+        let model = TranscriptionModelCatalog.plan(for: .cloudLive).inUse
 
         // If the previous polish is still running, cancel it — otherwise it would overwrite fresh deltas.
         polishTask?.cancel()
         polishTask = nil
-        realtimeTypedText = ""
+        liveLedger = LiveTypingLedger()
 
         let session = RealtimeVoiceSession()
         session.onFailed = { [weak self] msg in
@@ -376,54 +390,56 @@ final class VoiceToTextManager: NSObject {
                 await self.handleRealtimeFailure(message: msg)
             }
         }
-        // Every delta from the model is typed into the active field right away as a unicode keypress.
-        // Whisper models almost always start output with a leading space (a tokenizer
-        // artifact), so that space is eaten from the very first delta of the session.
+        // Every delta from the model is typed into the active field right away as a unicode keypress
+        // — but only while the keyboard still goes to the field where dictation started
+        // (`LiveTypingLedger`: once the cursor leaves, the rest of the speech waits for the clipboard).
         session.onDeltaTyped = { [weak self] delta in
             guard let self else { return }
             // Don't type during finalizing/stop — otherwise a late delta would sneak in after
             // `typed` is captured and desync the field from what we are about to replace.
             guard !self.isTranscribing else { return }
-            var piece = delta
-            if self.realtimeTypedText.isEmpty {
-                piece = String(piece.drop(while: { $0.isWhitespace }))
-            }
-            guard !piece.isEmpty else { return }
+            let stillHere = self.liveLedger.focusLeft ? false : self.keyboardStillIn(self.focusSnapshot)
             // Secure field: live typing is not allowed. The check is cheap (no BFS/hit test), and
             // focus may have moved to a password field during dictation.
             //
             // Staying silent is not an option: the user keeps talking, text stops appearing
             // mid-sentence, and without an explanation it looks like a breakage. Tell them ONCE per
             // session, otherwise the toast would pop up on every word.
-            // The `realtimeTypedText` accumulator is NOT extended here — otherwise the final
-            // replacement would count backspaces for text that isn't in the field and eat someone else's.
-            if CaretProbe.isSecureNow() {
+            // The ledger is NOT extended here — otherwise the final replacement would count
+            // backspaces for text that isn't in the field and eat someone else's.
+            if stillHere, CaretProbe.isSecureNow() {
                 if !self.liveTypingBlockedNotified {
                     self.liveTypingBlockedNotified = true
                     Log.warn(.voice, "VoiceToText: живая печать остановлена — защищённое поле")
-                    self.badgePresenter?.showBadge(BadgeText.secureTyping, kind: .warning)
+                    self.badgePresenter?.showBadge(BadgeText.secureTyping)
                 }
                 return
             }
-            self.realtimeTypedText += piece
-            TextInjector.type(piece, source: .combinedSession)
+            switch self.liveLedger.accept(delta, stillInStartField: stillHere) {
+            case .skip:
+                return
+            case .focusJustLeft:
+                Log.warn(.voice, "VoiceToText: курсор ушёл из поля — живая печать остановлена, вся диктовка уйдёт в буфер")
+                self.badgePresenter?.showBadge(BadgeText.focusLeftTyping)
+            case .type(let piece):
+                TextInjector.type(piece, source: .combinedSession)
+            }
         }
         liveTypingBlockedNotified = false   // new session — warn again
         realtimeSession = session
 
-        // No text overlay — the text goes straight into the field with the cursor. But
-        // a compact corner "recording" indicator is shown (unless disabled).
+        // No text overlay — the text goes straight into the field with the cursor. But a compact
+        // "recording" indicator is shown — where the person put it: the placement used to reach
+        // only the batch plate, and the live indicator always sat at top center.
         statusPresenter?.hideMenuBarIcon()
-        do {
-            realtimeIndicatorPresenter?.showRealtimeIndicator(
-                session: session,
-                elapsedProvider: { [weak self] in self?.elapsedSeconds() ?? 0 }
-            )
-        }
-        // Language from settings. "Auto" = don't send a code at all: a forced language on
-        // mixed ru/en speech hurts the result more than it helps.
-        let language = VoiceLanguage(rawValue: UserDefaults.standard.string(forKey: SettingsKeys.voiceLanguage) ?? "") ?? .default
-        session.start(apiKey: entry.value, model: model, language: language.apiCode ?? "ru")
+        realtimeIndicatorPresenter?.showRealtimeIndicator(
+            session: session,
+            elapsedProvider: { [weak self] in self?.elapsedSeconds() ?? 0 },
+            placement: indicatorPlacement
+        )
+        // Language from settings. "Auto" = no code at all (`nil`): a forced language on mixed
+        // ru/en speech hurts more than it helps. "Auto" used to send "ru" here.
+        session.start(apiKey: entry.value, model: model, language: VoiceLanguage.stored.apiCode)
     }
 
     /// Auto-fallback: realtime failed — try sending the accumulated audio through the regular
@@ -438,7 +454,9 @@ final class VoiceToTextManager: NSObject {
         // At least 1.5 s — on short recordings whisper models sometimes return an echo
         // of the prompt instead of "empty". 1.5 s guarantees the file contains speech.
         let hasUsableAudio = session.capturedSeconds >= 1.5
-        let typed = realtimeTypedText
+        let ledger = liveLedger
+        let typed = ledger.typed
+        let field = focusSnapshot
         Log.error(.voice, "VoiceToText: realtime failed (\(message)), captured=\(String(format: "%.2f", session.capturedSeconds))s, typed=\(typed.count) chars")
 
         stopTimer()
@@ -449,12 +467,19 @@ final class VoiceToTextManager: NSObject {
         guard hasUsableAudio else {
             // There was no connection — roll back what was typed (if anything got through).
             if !typed.isEmpty {
-                await replaceTypedText(oldLength: typed.count, newText: "")
+                _ = await editStartFieldIfSafe(ledger, field: field, oldLength: typed.count, newText: "")
             }
-            errorToastPresenter?.showVoiceErrorToast(
-                message: "voice.err.realtimeFailed".loc
-            )
-            realtimeTypedText = ""
+            if !MicrophonePermission.isAuthorized {
+                // No sound because macOS keeps the microphone closed: "the internet or the key"
+                // would send the person to the wrong place — the fix is the system's Privacy pane.
+                errorToastPresenter?.showVoiceErrorToast(message: "module.tryOut.voice.noMic".loc,
+                                                         fix: .microphoneAccess)
+            } else {
+                errorToastPresenter?.showVoiceErrorToast(
+                    message: "voice.err.realtimeFailed".loc
+                )
+            }
+            liveLedger = LiveTypingLedger()
             focusSnapshot = nil
             return
         }
@@ -469,8 +494,8 @@ final class VoiceToTextManager: NSObject {
         }
 
         Log.warn(.voice, "VoiceToText: fallback start, wav=\(tempURL.lastPathComponent)")
-        // The fallback to file transcription is done SILENTLY — the user doesn't need the
-        // transport internals, only the result (the "Processing…" indicator already said it all).
+        // The transport stays out of sight, but the failure does not: once the text is in the
+        // field, a toast says live typing didn't work (`announceLiveFallback`).
         isTranscribing = true
         defer {
             isTranscribing = false
@@ -483,40 +508,138 @@ final class VoiceToTextManager: NSObject {
         do {
             let raw = try await transcriptionService.transcribe(url: tempURL)
             Log.warn(.voice, "VoiceToText: fallback вернул текст длиной \(raw.count)")
+            // Esc during the fallback = the dictation is cancelled, same as Esc during live typing:
+            // what got typed is rolled back and nothing new is inserted.
+            if await rollBackFallbackIfCancelled(ledger, field: field) { return }
 
             // Paragraph formatting in the fallback goes through the LLM (as in the file-based path).
-            let formatted = await TextPolisher.apply(raw, target: postProcessTarget())
+            let formatted = await TextPolisher.apply(raw, target: .forVoice())
+            // The polish takes seconds — Esc may have come during it, and the badge already says "Cancelled".
+            if await rollBackFallbackIfCancelled(ledger, field: field) { return }
             let trimmed = formatted.trimmingCharacters(in: .whitespacesAndNewlines)
 
-            // Replace what realtime typed with the final fallback text.
+            // Replace what realtime typed with the final fallback text — or, if the cursor has left
+            // the start field, leave the field alone and hand the text over via the clipboard.
             if !trimmed.isEmpty {
-                await replaceTypedText(oldLength: typed.count, newText: trimmed)
+                let edited = await editStartFieldIfSafe(ledger, field: field, oldLength: typed.count, newText: trimmed)
+                if edited { announceLiveFallback() } else { bufferBecauseFocusLeft(trimmed) }
             } else if !typed.isEmpty {
-                await replaceTypedText(oldLength: typed.count, newText: "")
+                _ = await editStartFieldIfSafe(ledger, field: field, oldLength: typed.count, newText: "")
             }
-            realtimeTypedText = ""
+            liveLedger = LiveTypingLedger()
             focusSnapshot = nil
         } catch {
             Log.error(.voice, "VoiceToText: fallback transcribe failed: \(error.localizedDescription)")
             if !typed.isEmpty {
-                await replaceTypedText(oldLength: typed.count, newText: "")
+                _ = await editStartFieldIfSafe(ledger, field: field, oldLength: typed.count, newText: "")
             }
-            realtimeTypedText = ""
-            errorToastPresenter?.showVoiceErrorToast(message: humanReadableError(error))
+            liveLedger = LiveTypingLedger()
+            showRecognitionError(error)
             focusSnapshot = nil
         }
     }
 
-    private func humanReadableError(_ error: Error) -> String {
-        if let urlError = error as? URLError {
-            switch urlError.code {
-            case .notConnectedToInternet, .networkConnectionLost:
-                return "voice.err.offline".loc
-            case .timedOut: return "voice.err.timeout".loc
-            default: return "voice.err.network".loc
-            }
+    /// Live typing failed and the whole text was inserted at once. Said only when the text really
+    /// landed in the field: when it went to the clipboard, the clipboard badge speaks, and "inserted"
+    /// would be untrue.
+    private func announceLiveFallback() {
+        guard !liveFallbackAnnounced else {
+            Log.warn(.voice, "VoiceToText: печать на лету снова не сработала — вставлено целиком (тост в этом сеансе уже был)")
+            return
         }
-        return "voice.err.generic".loc
+        liveFallbackAnnounced = true
+        Log.warn(.voice, "VoiceToText: печать на лету не сработала — вставлено целиком, показан тост")
+        errorToastPresenter?.showVoiceInfoToast(message: "toast.voice.liveFellBack".loc, kind: .warning)
+    }
+
+    /// `true` = Esc cancelled the dictation: the live-typed text is rolled back and the fallback stops.
+    private func rollBackFallbackIfCancelled(_ ledger: LiveTypingLedger, field: FocusSnapshot?) async -> Bool {
+        guard OperationGate.cancelledNow() else { return false }
+        Log.warn(.voice, "VoiceToText: fallback отменён по Esc — откатываем набранное")
+        if !ledger.typed.isEmpty {
+            _ = await editStartFieldIfSafe(ledger, field: field, oldLength: ledger.typed.count, newText: "")
+        }
+        liveLedger = LiveTypingLedger()
+        focusSnapshot = nil
+        return true
+    }
+
+    /// Edits the start field only while it is safe: the ledger allows it (the cursor never left during
+    /// dictation) and the keyboard still goes there NOW — post-processing and the fallback take seconds,
+    /// and the person may switch away meanwhile. Otherwise the backspaces erase someone else's text.
+    /// `false` = the field was not touched.
+    private func editStartFieldIfSafe(_ ledger: LiveTypingLedger, field: FocusSnapshot?,
+                                      oldLength: Int, newText: String) async -> Bool {
+        guard ledger.mayEditField, keyboardStillIn(field) else {
+            Log.warn(.voice, "VoiceToText: курсор не в исходном поле — поле не трогаем")
+            return false
+        }
+        await replaceTypedText(oldLength: oldLength, newText: newText)
+        return true
+    }
+
+    /// The cursor left the start field: the dictation goes to the clipboard, and the badge says so —
+    /// otherwise the person looks for the text on screen and decides voice didn't work.
+    private func bufferBecauseFocusLeft(_ text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        ClipboardManager.write(trimmed)
+        badgePresenter?.showBadge(BadgeText.focusLeftBuffered)
+    }
+
+    /// The cursor left during live dictation: the WHOLE dictation (typed + said afterwards) goes to the
+    /// clipboard, processed by the chosen level if it needs a model. What got into the start field stays.
+    private func bufferAfterFocusLeft(_ text: String, target: TextPolishTarget, level: TextPolishLevel) {
+        guard level.requiresLLM, target.isUsable else {
+            bufferBecauseFocusLeft(text)
+            finishOverlay()
+            statusPresenter?.restoreMenuBarIcon()
+            releaseOperation()
+            return
+        }
+        polishTask?.cancel()
+        operationToken?.cancelBadge = BadgeText.polishCancelled
+        polishTask = Task { @MainActor [weak self] in
+            defer {
+                self?.finishOverlay()
+                self?.statusPresenter?.restoreMenuBarIcon()
+                self?.polishTask = nil
+                self?.releaseOperation()
+            }
+            let processed = await TextPolisher.apply(text, level: level, target: target)
+            // Esc drops only the rewrite: the dictation itself is still the person's only result.
+            let cancelled = Task.isCancelled || OperationGate.cancelledNow()
+            self?.bufferBecauseFocusLeft(cancelled ? text : processed)
+        }
+    }
+
+    /// The SAME reading of a recognition error as the file path's toasts and the try-out
+    /// (`TranscriptionService.userMessage`). A second, shorter copy lived here and said "Speech was
+    /// not recognized" for a dead key or an empty balance.
+    private func humanReadableError(_ error: Error) -> String {
+        TranscriptionService.userMessage(
+            for: error, provider: APIKeyStore.shared.currentSelection(for: .voiceToText).provider)
+    }
+
+    private func presentMissingKey() {
+        missingKeyPresenter?.presentMissingKey(for: .voiceToText, feature: "module.voiceToText.title".loc)
+    }
+
+    /// A recognition failure, with the click leading where its cause is fixed (`RecognitionFixRoute`):
+    /// the key rows of the voice screen, the top of that screen for the model, or nowhere for the
+    /// network and the service.
+    private func showRecognitionError(_ error: Error) {
+        let message = humanReadableError(error)
+        switch RecognitionFixRoute.place(for: error) {
+        case .keys:
+            errorToastPresenter?.showVoiceErrorToast(message: message, fix: .feature(.voiceToText))
+        case .model:
+            errorToastPresenter?.showVoiceErrorToast(message: message, actionTitle: "toast.openVoice".loc) { [weak self] in
+                self?.onOpenVoiceScreen?()
+            }
+        case .nowhere:
+            errorToastPresenter?.showVoiceErrorToast(message: message, fix: .nowhere)
+        }
     }
 
     // MARK: - Recording lifecycle
@@ -548,7 +671,7 @@ final class VoiceToTextManager: NSObject {
         let url = recorder.tempAudioURL
         guard FileManager.default.fileExists(atPath: url.path) else {
             Log.warn(.voice, "VoiceToText: нет аудиофайла — запись не состоялась")
-            badgePresenter?.showBadge(BadgeText.recordFailed, kind: .warning)
+            badgePresenter?.showBadge(BadgeText.recordFailed)
             return
         }
 
@@ -577,34 +700,39 @@ final class VoiceToTextManager: NSObject {
                 // chose "On this computer" so their speech wouldn't leave the machine, the screen
                 // promised "works without network or key", and the recording went to OpenAI with
                 // their own key. The only trace was a log line — and a log is not consent.
+                // There is no exception any more: the old remembered "cloud" answer is erased at
+                // launch (`LegacyCloudAnswerMigration`).
                 //
-                // Refuse and name the reason. Switching to the cloud is possible only by the user's
-                // explicit answer, and that answer is remembered.
-                // The user may have ALLOWED the cloud when the model was missing. That is not a
-                // silent route change but their own remembered answer — refusing against it would
-                // be just as wrong.
                 // "Downloaded" and "worked" are DIFFERENT things, and the message must tell them
-                // apart. While the reason was derived from `state.isReady`, a user with a downloaded
-                // model was told "not downloaded" — i.e. offered to download almost a gigabyte they
-                // already had, instead of the truth "the model failed to start".
-                let downloaded = LocalTranscriber.isDownloadedOnDisk
-                if !downloaded, ModelMissingChoice.stored == .useCloud {
-                    Log.info(.voice, "VoiceToText: модели нет, но облако разрешено человеком — распознаём в облаке")
-                    text = try await transcriptionService.transcribe(url: url)
+                // apart: a user with a downloaded model must not be offered to download it again.
+                if LocalTranscriber.isDownloadedOnDisk {
+                    Log.warn(.voice, "VoiceToText: локальная модель не дала результата (файлы на месте) — ОТКАЗ, в облако не уходим")
+                    badgePresenter?.showBadge(BadgeText.localModelFailed)
                 } else {
-                    let reason = downloaded ? BadgeText.localModelFailed : BadgeText.localModelMissing
-                    Log.warn(.voice, "VoiceToText: локальная модель \(downloaded ? "не дала результата (файлы на месте)" : "не скачана") — ОТКАЗ, в облако не уходим")
-                    badgePresenter?.showBadge(reason, kind: .warning)
-                    return
+                    // The files went away during the recording: the same answer as a press —
+                    // say so and download.
+                    Log.warn(.voice, "VoiceToText: локальной модели нет (файлы пропали) — ОТКАЗ, в облако не уходим")
+                    // `nil` here = the model is still in memory and yet gave nothing: say "failed",
+                    // never stay silent.
+                    let refusal = localModelRefusal() ?? .badge(BadgeText.localModelFailed)
+                    if case .badge(let message) = refusal { badgePresenter?.showBadge(message) }
                 }
+                return
             } else {
                 text = try await transcriptionService.transcribe(url: url)
             }
             Log.info(.voice, "VoiceToText: транскрипция получена, \(text.count) симв.")  // the text itself is NOT logged (privacy)
+            // Esc while "Processing…" is a real cancel: the badge says "Cancelled", so nothing may be
+            // inserted afterwards. Checked BEFORE the polish too — no paid LLM call for text that is
+            // thrown away.
+            if OperationGate.cancelledNow() {
+                Log.warn(.voice, "VoiceToText: отменено по Esc во время распознавания — текст не вставляем")
+                return
+            }
             // The post-processing tail shared by ALL recognition methods. It used to hang only on
             // the OpenAI branch of the file path: Gemini and the local model returned raw text, and
             // the enabled "paragraphs" and "anglicisms" settings simply had no effect on them.
-            let polished = await TextPolisher.apply(text, target: postProcessTarget())
+            let polished = await TextPolisher.apply(text, target: .forVoice())
             #if DEBUG
             // Local model vs cloud measurement. Started BEFORE insertion, but runs asynchronously
             // and doesn't delay it — otherwise the measurement would distort the impression of
@@ -617,7 +745,7 @@ final class VoiceToTextManager: NSObject {
             // tell whether the app broke or they spoke too quietly.
             guard !polished.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                 Log.warn(.voice, "VoiceToText: распознавание вернуло пустой текст")
-                badgePresenter?.showBadge(BadgeText.nothingHeard, kind: .warning)
+                badgePresenter?.showBadge(BadgeText.nothingHeard)
                 return
             }
 
@@ -626,6 +754,11 @@ final class VoiceToTextManager: NSObject {
             // ("…or not.This is a penalty" — dictated text stuck to the previous sentence, and
             // the user had to fix it by hand).
             let toInsert = InsertSpacing.prepared(polished, previous: characterBeforeCaret())
+            // The polish and focus restore above take seconds — Esc may have come during them.
+            if OperationGate.cancelledNow() {
+                Log.warn(.voice, "VoiceToText: отменено по Esc перед вставкой — текст не вставляем")
+                return
+            }
             pendingInsertText = toInsert
             guard canInsertRecognizedText() else { return }
             let keepInClipboard = UserDefaults.standard.object(forKey: SettingsKeys.voiceKeepInClipboard) as? Bool ?? true
@@ -640,7 +773,12 @@ final class VoiceToTextManager: NSObject {
             UsageStatsStore.shared.record(.dictatedWords, count: polished.wordCount)
         } catch {
             if let apiErr = error as? APIKeyError, apiErr == .missingKey {
-                APIKeyStore.shared.presentMissingKeyAlert()
+                presentMissingKey()
+            } else if !(error is CancellationError), !OperationGate.cancelledNow() {
+                // The service toasts each failed attempt with its text only, and that click led to
+                // the voice screen whatever the cause. The last one is shown again — the same text,
+                // now with the click going where this cause is fixed.
+                showRecognitionError(error)
             }
             Log.error(.voice, "VoiceToText: все попытки исчерпаны: \(error)")
         }
@@ -680,6 +818,14 @@ final class VoiceToTextManager: NSObject {
             cancelRealtimeSession()
             return
         }
+        // Live typing is over and the background polish is still running: the typed text STAYS in
+        // the field as spoken, only the rewrite is dropped (the badge says so — `cancelBadge`).
+        // The task's own `defer` releases the lock and hides the overlay.
+        if let task = polishTask {
+            task.cancel()
+            Log.warn(.voice, "VoiceToText: обработка живой печати отменена по Esc — текст оставлен как есть")
+            return
+        }
         guard recorder.isRecording else { return }
         statusAnimator?.endMenuAnimation()
         recorder.stop()
@@ -697,7 +843,8 @@ final class VoiceToTextManager: NSObject {
         guard let session = realtimeSession else { return }
         session.onDeltaTyped = nil
         finishOverlay()
-        let typed = realtimeTypedText
+        let ledger = liveLedger
+        let field = focusSnapshot
         polishTask?.cancel()
         polishTask = nil
         session.cancel()
@@ -706,13 +853,13 @@ final class VoiceToTextManager: NSObject {
         stopTimer()
         startDate = nil
         focusSnapshot = nil
-        // Roll back what was typed so far.
-        if !typed.isEmpty {
+        // Roll back what was typed so far — only in the start field, never in whatever has focus now.
+        if !ledger.typed.isEmpty {
             Task { @MainActor in
-                await self.replaceTypedText(oldLength: typed.count, newText: "")
+                _ = await self.editStartFieldIfSafe(ledger, field: field, oldLength: ledger.typed.count, newText: "")
             }
         }
-        realtimeTypedText = ""
+        liveLedger = LiveTypingLedger()
         statusPresenter?.restoreMenuBarIcon()
         releaseOperation()
         Log.warn(.voice, "VoiceToText: realtime отменено")
@@ -734,62 +881,34 @@ final class VoiceToTextManager: NSObject {
         // text under the cursor could change at any moment.
         realtimeIndicatorPresenter?.markRealtimeIndicatorProcessing()
         // The text is already in the field thanks to live delta typing.
-        let typed = realtimeTypedText
+        let ledger = liveLedger
+        let typed = ledger.typed
+        let field = focusSnapshot
         session.cancel()
         realtimeSession = nil
         stopTimer()
         startDate = nil
 
-        realtimeTypedText = ""
+        liveLedger = LiveTypingLedger()
         focusSnapshot = nil
 
         // Background post-processing — the same level and the same code as the file path
         // (`TextPolisher`). There used to be a separate pair of conditions with its own priority:
         // with polishing on, paragraph splitting was silently ignored.
         let level = TextPolisher.level
-        let target = postProcessTarget()
+        let target = TextPolishTarget.forVoice()
+        if !ledger.mayEditField {
+            bufferAfterFocusLeft(ledger.fullText, target: target, level: level)
+            return
+        }
         if !typed.isEmpty, level.requiresLLM, target.isUsable {
-            startBackgroundPostProcess(typed: typed, target: target, level: level)
+            startBackgroundPostProcess(typed: typed, field: field, target: target, level: level)
         } else {
             // Nothing to process — dictation ends right here, remove the badge.
             finishOverlay()
             statusPresenter?.restoreMenuBarIcon()
             releaseOperation()
         }
-    }
-
-    /// Where transcript post-processing goes: provider, key and model — in ONE store read.
-    ///
-    /// These used to be two methods (`postProcessKey` and `postProcessModel`), and the provider
-    /// wasn't read at all: `TextPolisher` assumed post-processing was always OpenAI. With a Gemini
-    /// key the user got a 401 and a "Couldn't polish" message without a reason. Post-processing
-    /// goes TO THE SAME provider whose key is selected on the voice screen — as the keys screen
-    /// promises ("goes only to the selected provider"), and regardless of who did the
-    /// recognition: the local model also sends text to the cloud at this step.
-    private func postProcessTarget() -> TextPolishTarget {
-        let store = APIKeyStore.shared
-        let selection = store.currentSelection(for: .voiceToText)
-        let entry = store.entry(for: selection)
-        let provider = entry?.provider ?? selection.provider
-        return TextPolishTarget(provider: provider,
-                                apiKey: entry?.value ?? "",
-                                model: postProcessModel(provider: provider))
-    }
-
-    /// The transcript POST-PROCESSING model: the chat model from the picker. A transcription model
-    /// must not get here — it doesn't accept a chat request, and post-processing silently failed
-    /// with a "Processing failed" badge instead of paragraphs. The fallback model is taken from the
-    /// CURRENT provider: substituting the OpenAI default for a Gemini key would just trade one
-    /// failure for another.
-    private func postProcessModel(provider: APIProvider) -> String {
-        let picked = APIKeyStore.shared.model(for: .voiceToText)
-        let resolved = TextPolishModel.resolve(picked: picked,
-                                               transcriptionModelIDs: Set(TranscriptionModelCatalog.openAIIDs),
-                                               fallback: provider.defaultModel)
-        if resolved != picked {
-            Log.warn(.voice, "VoiceToText: в пикере осталась транскрипционная модель «\(picked)» — обрабатываем текст запасной чат-моделью \(provider.title)")
-        }
-        return resolved
     }
 
     /// Recording badge placement — THE key the UI writes.
@@ -807,8 +926,11 @@ final class VoiceToTextManager: NSObject {
     /// Starts post-processing in the background. The menu bar icon stays hidden until
     /// the pass finishes. If the result differs, the tail after the common prefix is
     /// replaced via a lossless AX substitution.
-    private func startBackgroundPostProcess(typed: String, target: TextPolishTarget, level: TextPolishLevel) {
+    private func startBackgroundPostProcess(typed: String, field: FocusSnapshot?,
+                                            target: TextPolishTarget, level: TextPolishLevel) {
         polishTask?.cancel()
+        // Esc from here on cancels only the rewrite — the plain "Cancelled" would suggest the text is gone.
+        operationToken?.cancelBadge = BadgeText.polishCancelled
         polishTask = Task { @MainActor [weak self] in
             defer {
                 // The "Processing…" badge was kept exactly until this point: post-processing edits
@@ -822,7 +944,7 @@ final class VoiceToTextManager: NSObject {
                 self?.releaseOperation()
             }
             let processed = await TextPolisher.apply(typed, level: level, target: target)
-            if Task.isCancelled { return }
+            if Task.isCancelled || OperationGate.cancelledNow() { return }
             let trimmed = processed.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmed.isEmpty || trimmed == typed { return }
             guard let self else { return }
@@ -838,6 +960,14 @@ final class VoiceToTextManager: NSObject {
             let endsWithTyped = fieldText?.hasSuffix(typed) ?? false
             Log.info(.voice, "VoiceToText: post-process(\(level.rawValue)) typed=\(typed.count) field=\(fieldLen) endsWithTyped=\(endsWithTyped) toDelete=\(toDelete) toType=\(toType.count)")
 
+            // The processing took seconds — the person may have switched away. Then the raw text stays
+            // in the start field and the processed one goes to the clipboard: backspaces now would land
+            // in someone else's field.
+            guard self.keyboardStillIn(field) else {
+                Log.warn(.voice, "VoiceToText: курсор ушёл за время обработки — обработанный текст в буфер")
+                self.bufferBecauseFocusLeft(trimmed)
+                return
+            }
             await self.replaceTypedText(oldLength: toDelete, newText: toType)
         }
     }
@@ -938,14 +1068,26 @@ final class VoiceToTextManager: NSObject {
 
     // MARK: - Focus
 
+    /// System-wide focus first, then the frontmost app's own (`AXRead.keyboardFocus`) — the same way
+    /// `keyboardStillIn` asks later, so the two elements are comparable. The system-wide query alone
+    /// fails with "cannot complete" in some apps (seen in a Safari web app: -25204, while
+    /// the app's own focus answered): the snapshot came out empty, and live typing silently lost its
+    /// "cursor left the field" guard and the file path its focus restore.
     private func captureFocusSnapshot() -> FocusSnapshot? {
         guard AXIsProcessTrusted() else { return nil }
         let app = NSWorkspace.shared.frontmostApplication
-        let system = AXUIElementCreateSystemWide()
-        var focused: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(system, kAXFocusedUIElementAttribute as CFString, &focused) == .success,
-              let focused, CFGetTypeID(focused) == AXUIElementGetTypeID() else { return nil }
-        return FocusSnapshot(app: app, element: unsafeBitCast(focused, to: AXUIElement.self))
+        guard let focus = AXRead.keyboardFocus(frontmostPID: app?.processIdentifier) else { return nil }
+        return FocusSnapshot(app: app, element: focus.element)
+    }
+
+    /// Whether keystrokes still go to the field where dictation started. Unknown (no start snapshot, or
+    /// accessibility didn't answer) counts as "still there" — the behavior before this check — rather
+    /// than stopping typing for no visible reason.
+    private func keyboardStillIn(_ field: FocusSnapshot?) -> Bool {
+        guard let field else { return true }
+        let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        guard let now = AXRead.keyboardFocus(frontmostPID: front) else { return true }
+        return CFEqual(now.element, field.element)
     }
 
     // MARK: - Gate for inserting recognized text
@@ -985,9 +1127,9 @@ final class VoiceToTextManager: NSObject {
     /// Refusing to insert: the dictation is NOT lost — it goes to the clipboard and we say why.
     /// The channel is the badge at the caret, not an error toast: this is a normal refusal, not
     /// a failure, and an error toast offers to open settings that have nothing to do with it.
-    private func refuseInsertion(reason: String, caretRect: CGRect?) -> Bool {
+    private func refuseInsertion(reason: BadgeMessage, caretRect: CGRect?) -> Bool {
         ClipboardManager.write(pendingInsertText)
-        badgePresenter?.showBadge(reason, kind: .warning, caretRect: caretRect)
+        badgePresenter?.showBadge(reason, caretRect: caretRect)
         return false
     }
 

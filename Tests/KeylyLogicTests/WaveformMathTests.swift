@@ -63,6 +63,22 @@ import Foundation
         }
     }
 
+    /// "Processing" must not look like "listening": after the stop the wave used to rise to 19.3 pt,
+    /// above the live wave of quiet speech. Its peak stays below the peak of quiet
+    /// speech (level 0.27, as measured on a built-in microphone from arm's length).
+    @Test func волнаОбработкиНижеТихойРечи() {
+        let times = stride(from: 0.0, to: 4.0, by: 0.05).map { $0 }
+        let processingPeak = times.flatMap { t in
+            (0..<WaveformMath.barCount).map { WaveformMath.processingHeight(time: t, index: $0) }
+        }.max() ?? 0
+        let quietSpeechPeak = times.flatMap { t in
+            (0..<WaveformMath.barCount).map { WaveformMath.liveHeight(level: 0.27, time: t, index: $0) }
+        }.max() ?? 0
+        #expect(processingPeak <= WaveformMath.minBar + WaveformMath.processingRise + 0.001)
+        #expect(processingPeak < quietSpeechPeak,
+                "обработка до \(processingPeak)pt, тихая речь до \(quietSpeechPeak)pt — обработка выглядит как запись")
+    }
+
     /// Heights never exceed the pill geometry at any loudness and at any moment.
     @Test func высотыВсегдаВГраницах() {
         for t in stride(from: 0.0, to: 5.0, by: 0.13) {

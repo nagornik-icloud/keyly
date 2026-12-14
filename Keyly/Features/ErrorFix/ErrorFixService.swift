@@ -8,6 +8,8 @@ final class ErrorFixer {
     weak var statusAnimator: MenuBarAnimating?
     weak var errorPresenter: ErrorToastPresenting?
     weak var badgePresenter: BadgePresenting?
+    /// "Needs an API key" refusal with a way to add one.
+    weak var missingKeyPresenter: MissingKeyPresenting?
 
     /// The prompt is BUILT from the selected strictness level, not hard-coded. There used to be
     /// two fixed strings here, and the switch on the typo screen affected nothing — a phantom
@@ -54,7 +56,18 @@ final class ErrorFixer {
         // Secure field (password): nothing may be extracted — the text would go to the LLM over the network.
         guard !CaretProbe.isSecureNow() else {
             Log.warn(.errorFix, "ErrorFixer: secure-поле — исправление отменено, текст не извлекаем")
-            badgePresenter?.showBadge(CaretProbe.secureInputLooksStuck() ? BadgeText.secureStuck : BadgeText.secureField, kind: .warning)
+            badgePresenter?.showBadge(CaretProbe.secureInputLooksStuck() ? BadgeText.secureStuck : BadgeText.secureField)
+            return
+        }
+
+        // Only in a text field, and BEFORE the key check: outside a field "there is no field" is
+        // the true answer, "no key" would send the user to settings for nothing. Typed text is
+        // passed for the echo proof — the selection case simply finds no echo.
+        let typed = InputMonitor.shared.recentlyTypedCharacters(count: 64, maxGap: 2.0)
+        let check = InputFieldCheck.evaluate(.errorFix, typed: typed)
+        let gate = check.verdict
+        if case .refuse(let reason) = gate {
+            badgePresenter?.showBadge(BadgeText.refusal(reason))
             return
         }
 
@@ -62,9 +75,18 @@ final class ErrorFixer {
         // sit inside the model call: the app would copy the text, show "Fixing…", and only
         // then say it had nothing to fix with. From outside that reads as a breakage, not as
         // an unconfigured module.
+        // The refusal is a toast with a way out, not a badge: a badge only said a key was needed
+        // and left the user to find where keys are added.
+        // Pressed right after launch, the Keychain may not have answered yet: an empty list then is
+        // "not read", and "no key" would be a false alarm.
+        guard await APIKeyStore.shared.keysReady() else {
+            Log.warn(.errorFix, "ErrorFixer: связка ключей ещё читается — исправление не начато")
+            badgePresenter?.showBadge(BadgeText.keysLoading)
+            return
+        }
         guard APIKeyStore.shared.entry(for: APIKeyStore.shared.currentSelection(for: .errorFix)) != nil else {
             Log.warn(.errorFix, "ErrorFixer: ключа нет — исправление не начато")
-            badgePresenter?.showBadge(BadgeText.errorFixNeedsKey, kind: .warning)
+            presentMissingKey()
             return
         }
 
@@ -72,7 +94,7 @@ final class ErrorFixer {
         // "Fixing…" with no result reads as a frozen app.
         guard !NetworkReachability.shared.isDefinitelyOffline else {
             Log.warn(.errorFix, "ErrorFixer: сети нет — исправление не начато")
-            badgePresenter?.showBadge(BadgeText.offline, kind: .warning)
+            badgePresenter?.showBadge(BadgeText.offline)
             return
         }
 
@@ -88,7 +110,7 @@ final class ErrorFixer {
 
         let original: String
         let isFragment: Bool
-        switch await selectAllAndCopyText() {
+        switch await selectAllAndCopyText(allowSelectAll: gate.allowsSelectAll) {
         case .fragment(let text):
             original = text; isFragment = true
         case .wholeField(let text):
@@ -97,11 +119,11 @@ final class ErrorFixer {
             // A specific reason that hints what to do — "couldn't read" would be a lie here:
             // there was NOTHING to read from, there is no field.
             Log.warn(.errorFix, "ErrorFixer: поля нет — исправлять нечего")
-            badgePresenter?.showBadge(BadgeText.noTextField, kind: .warning)
+            badgePresenter?.showBadge(BadgeText.noTextField)
             return
         case .failed:
             Log.error(.errorFix, "ErrorFixer: не удалось скопировать текст")
-            badgePresenter?.showBadge(BadgeText.readFailed, kind: .warning)
+            badgePresenter?.showBadge(BadgeText.readFailed)
             return
         }
 
@@ -114,7 +136,7 @@ final class ErrorFixer {
         }
 
         statusAnimator?.beginMenuAnimation()
-        badgePresenter?.showBadge(BadgeText.fixing, kind: .progress)
+        badgePresenter?.showBadge(BadgeText.fixing)
         defer {
             statusAnimator?.endMenuAnimation()
             // ONLY the progress badge: "Fixing… → No errors found" happens synchronously, and an
@@ -140,6 +162,18 @@ final class ErrorFixer {
             return
         }
 
+        // The field was checked BEFORE the model request; seconds have passed since. If the focus
+        // went to another app, a menu or a file list, ⌘V would land there — the very damage the
+        // field check exists to prevent. The answer goes to the clipboard instead (the outer defer
+        // would otherwise roll it back), and nothing is recorded for undo: nothing was replaced.
+        if InputFieldCheck.focusLeft(sinceOwner: check.owner) {
+            Log.warn(.errorFix, "ErrorFixer: фокус ушёл из поля за время запроса — вставка отменена, результат отдан в буфер")
+            ClipboardManager.write(fixed)
+            keepClipboardResult = true
+            badgePresenter?.showBadge(BadgeText.noFieldBuffered)
+            return
+        }
+
         // A before/after pair: undo uses it to find ITS piece and revert only that, without
         // touching what the user types later.
         LastActionStore.shared.record(before: original, after: fixed,
@@ -155,7 +189,7 @@ final class ErrorFixer {
             // vanishes without a trace — the log used to claim otherwise while the text was gone.
             ClipboardManager.write(fixed)
             keepClipboardResult = true
-            badgePresenter?.showBadge(BadgeText.secureBuffered, kind: .warning)
+            badgePresenter?.showBadge(BadgeText.secureBuffered)
             return
         }
         // The defer above restores the clipboard (its snapshot was taken BEFORE extraction and
@@ -223,7 +257,7 @@ final class ErrorFixer {
     /// Also returns the FRAGMENT flag: the prompt depends on it. A selected piece inside a
     /// sentence can't be polished as standalone text — the model would capitalize it and add
     /// a final period.
-    private func selectAllAndCopyText() async -> TextSource {
+    private func selectAllAndCopyText(allowSelectAll: Bool) async -> TextSource {
         if let selected = selectionViaAX() {
             Log.info(.errorFix, "ErrorFixer: взято выделение через AX, длина \(selected.count), промпт=фрагмент")
             return .fragment(selected)
@@ -234,15 +268,12 @@ final class ErrorFixer {
         }
         // Cmd+A is DESTRUCTIVE: in plain web page text it selects the whole page (seen in
         // Safari: click into article text → the entire page got selected).
-        // So "take the whole field" is allowed only when editability is PROVEN — tiers
-        // .caret/.editable. Tier .ambiguous (AX is silent, the app is merely on the list of text
-        // apps) is not proof: that's exactly the tier behind a browser page.
-        //
-        // A caret is not editability, and the cost of error is asymmetric here — a refusal
-        // costs one more key press, a false positive wipes someone's text.
-        let probe = CaretProbe.resolve(context: "errorFix.selectAll")
-        guard probe.isEditable else {
-            Log.warn(.errorFix, "ErrorFixer: Cmd+A запрещён — редактируемость не доказана (\(probe.confidence))")
+        // So "take the whole field" is allowed only when the field check PROVED a field (focus or
+        // typed-text echo). An app that is silent by design (VS Code family) passes the gate only
+        // for a selection — guessing a field there and wiping its text is not worth one more key
+        // press.
+        guard allowSelectAll else {
+            Log.warn(.errorFix, "ErrorFixer: Cmd+A запрещён — поле не доказано, выделения нет")
             return .notEditable
         }
         Log.info(.errorFix, "ErrorFixer: выделения нет — берём всё поле (Cmd+A), промпт=всё поле")
@@ -307,17 +338,18 @@ final class ErrorFixer {
             let fixed = try await fixTextViaLLM(original, isFragment: isFragment)
             guard fixed != original else {
                 Log.info(.errorFix, "ErrorFixer: текст не изменился, пропускаем вставку")
-                badgePresenter?.showBadge(BadgeText.noErrorsFound, kind: .info)
+                badgePresenter?.showBadge(BadgeText.noErrorsFound)
                 return nil
             }
             return fixed
         } catch ErrorFixFailure.modelAnswered {
             // The user's field stays untouched — that's the correct outcome: their text matters
             // more than a failed fix.
-            badgePresenter?.showBadge(BadgeText.polishAnswered, kind: .warning)
+            badgePresenter?.showBadge(BadgeText.polishAnswered)
             return nil
         } catch APIKeyError.missingKey {
-            APIKeyStore.shared.presentMissingKeyAlert()
+            // The key was deleted between the check above and the request.
+            presentMissingKey()
             return nil
         } catch {
             Log.error(.errorFix, "ErrorFixer: ошибка LLM: \(LogSanitizer.sanitize(String(describing: error)))")
@@ -326,15 +358,17 @@ final class ErrorFixer {
         }
     }
 
+    private func presentMissingKey() {
+        missingKeyPresenter?.presentMissingKey(for: .errorFix, feature: "module.errorFix.title".loc)
+    }
+
     private func presentError(_ error: Error) {
         let store = APIKeyStore.shared
         let selection = store.currentSelection(for: .errorFix)
-        let message = LLMErrorPresenter.userMessage(
-            for: error,
-            provider: selection.provider,
-            model: store.model(for: .errorFix)
-        )
-        errorPresenter?.showErrorToast(message: message)
+        let failure = LLMFailure.classify(error, provider: selection.provider)
+        let message = LLMErrorPresenter.message(for: failure, provider: selection.provider,
+                                                model: store.model(for: .errorFix))
+        errorPresenter?.showErrorToast(message: message, fix: FixRoute.place(for: failure, context: .errorFix))
     }
 
     // MARK: - LLM
@@ -369,18 +403,11 @@ final class ErrorFixer {
         // verbatim into the system prompt (`ErrorFixPrompt.text`).
         let userText = PromptGuardrails.fenced(text)
         let system = Self.systemPrompt(isFragment: isFragment)
-        let answer: String
-        switch entry.provider {
-        case .openai:
-            answer = try await OpenAIClient.complete(systemPrompt: system,
-                                                     userText: userText,
-                                                     model: model,
-                                                     apiKey: entry.value)
-        case .gemini:
-            answer = try await GeminiClient.complete(prompt: system + "\n" + userText,
-                                                     model: model,
-                                                     apiKey: entry.value)
-        }
+        let answer = try await LLMCompletion.complete(provider: entry.provider,
+                                                      systemPrompt: system,
+                                                      userText: userText,
+                                                      model: model,
+                                                      apiKey: entry.value)
 
         // THE STAKES ARE HIGHER HERE THAN IN VOICE: the fixed text REPLACES what the user wrote,
         // right in their field. A model answer that gets this far overwrites what they typed.
@@ -390,8 +417,9 @@ final class ErrorFixer {
         // Fences are stripped BEFORE judging and BEFORE returning: the model repeats them even
         // though the prompt says not to (seen in practice). Doubly important here — the answer
         // goes straight into the user's field, and our service lines would end up in their text.
-        let clean = PromptGuardrails.unfenced(answer)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        // A final period the person never typed is removed too (`TrailingPeriod`).
+        let clean = TrailingPeriod.matching(PromptGuardrails.unfenced(answer)
+            .trimmingCharacters(in: .whitespacesAndNewlines), input: text)
 
         // An empty or whitespace-only answer is a failure, not "the text disappeared". Next comes
         // a paste into the user's FIELD, and an empty string would wipe what they wrote. The
