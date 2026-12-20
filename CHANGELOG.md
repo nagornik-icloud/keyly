@@ -1,5 +1,24 @@
 # Changelog
 
+## 3.1.1
+
+Fixes. Settings, keys, snippets and commands carry over from 3.1.0 as they are.
+
+- Snippet palette: opens and takes typing every time, not only the first time. The arrow keys
+  move through the list, Esc returns to the document you were in, the window keeps its width
+  and stays centred, and search finds a snippet typed in the other keyboard layout. With
+  nothing found, the palette offers to create a snippet with that name; with all snippets
+  turned off, it opens the list.
+- Snippet palette: no longer brings the Keyly window up over your document.
+- "Create" from the palette could keep creating empty snippets in a loop. Fixed.
+- Snippet preview no longer shows the `{cursor}` marker.
+- Cheat sheet: the bottom rows were cut off when there were many shortcuts; all rows are shown.
+- Menu bar: the pause item no longer shows a misleading checkmark, and it stays in step with
+  the main window.
+- Overview: dictation without microphone access is no longer called "ready"; it says that
+  dictation will work once the microphone is allowed.
+- A new notice could be hidden by the old one fading out. Fixed.
+
 ## 3.1.0
 
 ### What works differently

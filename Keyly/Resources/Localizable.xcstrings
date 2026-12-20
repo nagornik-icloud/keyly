@@ -7863,6 +7863,22 @@
         }
       }
     },
+    "overview.firstSteps.voice.doneNoMic": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "recognition is set up — dictation starts once microphone access is granted below"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "распознавание настроено — диктовка заработает после разрешения микрофона ниже"
+          }
+        }
+      }
+    },
     "overview.firstSteps.voice.doneLocal": {
       "localizations": {
         "en": {
@@ -8113,6 +8129,42 @@
         }
       }
     },
+    "palette.allDisabled": {
+      "comment": "Палитра: сниппеты есть, но все выключены",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "All snippets are turned off"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Все сниппеты выключены"
+          }
+        }
+      }
+    },
+    "palette.createNamed": {
+      "comment": "Палитра: ничего не найдено — создать сниппет с этим именем",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Create “%@”"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Создать «%@»"
+          }
+        }
+      }
+    },
     "palette.count": {
       "extractionState": "stale",
       "localizations": {
@@ -8237,6 +8289,60 @@
         }
       }
     },
+    "palette.hint.create": {
+      "comment": "Подсказка палитры сниппетов: Enter создаёт первый сниппет",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "create"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "создать"
+          }
+        }
+      }
+    },
+    "palette.hint.edit": {
+      "comment": "Подсказка палитры: ⌘↩ открывает выбранный сниппет в редакторе",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "edit"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "изменить"
+          }
+        }
+      }
+    },
+    "palette.hint.open": {
+      "comment": "Подсказка палитры: Enter открывает список сниппетов",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "open"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "открыть"
+          }
+        }
+      }
+    },
     "palette.hint.insert": {
       "extractionState": "stale",
       "localizations": {
@@ -8318,6 +8424,24 @@
           "stringUnit": {
             "state": "translated",
             "value": "Ничего не найдено"
+          }
+        }
+      }
+    },
+    "palette.openSnippets": {
+      "comment": "Палитра: все сниппеты выключены — открыть список, где их включают",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Open snippets"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Открыть сниппеты"
           }
         }
       }

@@ -156,7 +156,8 @@ extension OnboardingView {
             localModelReady: localModelUsable,
             hasRecognitionKey: moduleHasKey(.voiceToText),
             hasAnyAIKey: apiKeyStore.hasAnyKey,
-            voiceEnabled: isModuleEnabled(.voiceToText))
+            voiceEnabled: isModuleEnabled(.voiceToText),
+            micMissing: needsMic)
     }
 
     // MARK: - Header
@@ -833,6 +834,7 @@ struct FirstStepsCard: View {
         switch step {
         case .layout: return "overview.firstSteps.layout.doneHint".loc
         case .voice:
+            if input.micMissing { return "overview.firstSteps.voice.doneNoMic".loc }
             return (input.voiceIsLocal ? "overview.firstSteps.voice.doneLocal"
                                        : "overview.firstSteps.voice.doneCloud").loc
         case .aiKey:  return "overview.firstSteps.aiKey.doneHint".loc

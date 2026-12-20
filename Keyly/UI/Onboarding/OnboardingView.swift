@@ -366,14 +366,15 @@ struct OnboardingView: View {
         }
         // Entry from the palette: open the snippets section and expand the right one,
         // or create a new one — both paths must bring the user to where they see the result.
-        .onReceive(NotificationCenter.default.publisher(for: .openSnippetInEditor)) { note in
+        .onReceive(NotificationCenter.default.publisher(for: .showSnippetInEditorWindow)) { note in
             snippets = SnippetStore.load()
             snippetQuery = ""
             selection = .snippets
             if let id = note.object as? UUID {
                 expandedSnippetId = id
-            } else {
-                let created = Snippet(content: "")
+            } else if let name = note.object as? String {
+                // From the palette's empty state; the search text that found nothing is the name.
+                let created = Snippet(name: name.isEmpty ? nil : name, content: "")
                 snippets.append(created)
                 persistSnippets()
                 expandedSnippetId = created.id

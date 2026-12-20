@@ -150,6 +150,13 @@ enum SnippetPlaceholders {
         return (result, String.Index(utf16Offset: start + token.utf16.count, in: result))
     }
 
+    /// Text as a PERSON reads it in a preview: the cursor token marks a position, not content,
+    /// and showed up literally ("name{cursor}.surname…") in the palette (20.12.2026).
+    /// Date, time and clipboard tokens stay — they say what will be inserted there.
+    static func forDisplay(_ content: String) -> String {
+        Token.caret.spellings.reduce(content) { $0.replacingOccurrences(of: $1, with: "") }
+    }
+
     /// Whether the text has any placeholder — decides whether clipboard access and caret
     /// recalculation are needed.
     static func containsPlaceholders(_ content: String) -> Bool {

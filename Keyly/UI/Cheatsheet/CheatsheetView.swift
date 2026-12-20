@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 /// Cheatsheet of active shortcuts.
@@ -32,7 +33,23 @@ struct CheatsheetView: View {
     /// groups take ~515 pt, and at 480 the last group would hide below the edge — with no scroll
     /// bars in the product, nothing would say it is there. 600 still fits under the 18 % top inset
     /// of a 13" screen (visible height ~875 pt).
-    static let maxHeight: CGFloat = 600
+    ///
+    /// 600 was still a fixed cap: with a few custom commands and apps the GLOBAL group (snippet
+    /// palette, the cheatsheet itself) fell below the edge — the one place that names the palette
+    /// shortcut hid it (found 20.12.2026). Now the cap is what the screen allows under the same
+    /// 18 % top inset, never less than 600.
+    /// Where the cheatsheet opens: the screen under the mouse, else the main one.
+    @MainActor static func targetScreen() -> NSScreen? {
+        NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? NSScreen.main
+    }
+
+    @MainActor static var maxHeight: CGFloat {
+        // The SAME screen the controller places the panel on (the one under the mouse), not
+        // `NSScreen.main`: with a tall external monitor holding the key window, a cap measured
+        // there pushed the panel's top off a smaller laptop screen (review 20.12.2026).
+        let visible = CheatsheetView.targetScreen()?.visibleFrame.height ?? 875
+        return max(600, floor(visible * (1 - FloatingPlacement.topInsetFraction)) - 24)
+    }
 
     /// Gallery capture. `ImageRenderer` doesn't draw `ScrollView` content — it comes out empty,
     /// and the window in the frame looks like an empty frame with a title. Same class as with

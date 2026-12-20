@@ -15,14 +15,52 @@ struct SnippetPaletteView: View {
     @State private var selectedIndex = 0
     @FocusState private var searchFocused: Bool
 
+    /// Disabled snippets never reach the list (`SnippetSearch` skips them). "No snippets" is
+    /// therefore about ENABLED ones: with all of them off, the palette used to say "Nothing found"
+    /// to someone who had not typed anything.
+    private var hasEnabled: Bool { snippets.contains { $0.isEnabled } }
+
     private var results: [Snippet] {
         SnippetSearch.rank(snippets, query: snapshot ? snapshotQuery : query)
     }
 
     /// Open the snippet in the main window editor (⌘↩).
     var onEdit: ((Snippet) -> Void)?
-    /// Create the first snippet from an empty palette.
-    var onCreateSnippet: (() -> Void)?
+    /// Create a snippet from the palette; the argument is the search text that found nothing
+    /// (it becomes the new snippet's name), `nil` for an empty library.
+    var onCreateSnippet: ((String?) -> Void)?
+    /// All snippets are turned off: open the list where they are turned back on.
+    var onOpenSnippets: (() -> Void)?
+
+    /// What Enter does when there is nothing to pick. Each empty state leads somewhere: a
+    /// "Nothing found" with only "esc" was a dead end, and "create" while every snippet is merely
+    /// turned off breeds duplicates (UX review 20.12.2026).
+    private enum EmptyAction { case create(name: String?), openList }
+
+    private var trimmedQuery: String {
+        (snapshot ? snapshotQuery : query).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var emptyAction: EmptyAction {
+        if snippets.isEmpty { return .create(name: nil) }
+        if !hasEnabled { return .openList }
+        return .create(name: trimmedQuery.isEmpty ? nil : trimmedQuery)
+    }
+
+    private func runEmptyAction() {
+        switch emptyAction {
+        case .create(let name): onCreateSnippet?(name)
+        case .openList: onOpenSnippets?()
+        }
+    }
+
+    private var emptyActionTitle: String {
+        switch emptyAction {
+        case .create(let name?): return "palette.createNamed".loc(name)
+        case .create(nil): return "palette.createSnippet".loc
+        case .openList: return "palette.openSnippets".loc
+        }
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -64,10 +102,9 @@ struct SnippetPaletteView: View {
         // The hints at the bottom promise ↑↓ and Esc — a promise the interface must keep.
         // Arrows are intercepted here, not in the search field: there they would move the text caret.
         .onMoveCommand { direction in
-            guard !results.isEmpty else { return }
             switch direction {
-            case .up:   selectedIndex = max(0, selectedIndex - 1)
-            case .down: selectedIndex = min(results.count - 1, selectedIndex + 1)
+            case .up:   _ = moveSelection(by: -1)
+            case .down: _ = moveSelection(by: 1)
             default:    break
             }
         }
@@ -103,6 +140,11 @@ struct SnippetPaletteView: View {
                         .textFieldStyle(.plain)
                         .focused($searchFocused)
                         .onSubmit { pickSelected() }
+                        // The focused field ate ↑↓ as caret moves, so `onMoveCommand` on the
+                        // container never fired: the hint promised arrows that did nothing
+                        // (measured live 20.12.2026). Take them here, before the field does.
+                        .onKeyPress(.downArrow) { moveSelection(by: 1) }
+                        .onKeyPress(.upArrow) { moveSelection(by: -1) }
                 }
             }
             .font(.system(size: 15))
@@ -164,7 +206,7 @@ struct SnippetPaletteView: View {
 
     @ViewBuilder
     private func previewBody(_ content: String) -> some View {
-        let text = Text(content)
+        let text = Text(SnippetPlaceholders.forDisplay(content))
             .font(Theme.Typography.body)
             .foregroundStyle(Theme.Colors.fgMuted)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -233,24 +275,31 @@ struct SnippetPaletteView: View {
     /// window and understood neither what it is for nor what to do next.
     private var emptyState: some View {
         VStack(spacing: Theme.Space.m) {
-            Image(systemName: snippets.isEmpty ? "text.badge.plus" : "magnifyingglass")
+            Image(systemName: hasEnabled ? "magnifyingglass" : "text.badge.plus")
                 .font(.system(size: 22, weight: .regular))
                 .foregroundStyle(Theme.Colors.fgDim)
-            Text(snippets.isEmpty ? "palette.noSnippets".loc : "palette.nothingFound".loc)
+            Text(emptyTitle)
                 .font(Theme.Typography.bodyEmphasis)
                 .foregroundStyle(Theme.Colors.fgMuted)
+            // What a snippet IS — only for someone who has none yet.
             if snippets.isEmpty {
                 Text("palette.noSnippets.hint".loc)
                     .font(Theme.Typography.caption)
                     .foregroundStyle(Theme.Colors.fgDim)
                     .multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)
-                Button("palette.createSnippet".loc) { onCreateSnippet?() }
-                    .buttonStyle(KeylySecondaryButtonStyle())
             }
+            Button(emptyActionTitle) { runEmptyAction() }
+                .buttonStyle(KeylySecondaryButtonStyle())
         }
         .padding(Theme.Space.l)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var emptyTitle: String {
+        if snippets.isEmpty { return "palette.noSnippets".loc }
+        if !hasEnabled { return "palette.allDisabled".loc }
+        return "palette.nothingFound".loc
     }
 
     /// Key hints: the palette is keyboard-only, and without them it is not obvious
@@ -262,6 +311,16 @@ struct SnippetPaletteView: View {
             if hasResults {
                 hint("↑↓", "palette.hint.navigate".loc)
                 hint("↩", "palette.hint.insert".loc)
+                // ⌘↩ worked but was named nowhere — a hidden door is a missing door.
+                hint("⌘↩", "palette.hint.edit".loc)
+            } else {
+                // The palette is keyboard-first: with nothing to pick, Enter runs the empty
+                // state's action. The only way out used to be the mouse button (20.12.2026).
+                if case .openList = emptyAction {
+                    hint("↩", "palette.hint.open".loc)
+                } else {
+                    hint("↩", "palette.hint.create".loc)
+                }
             }
             hint("esc", "palette.hint.close".loc)
             Spacer(minLength: 0)
@@ -314,14 +373,20 @@ struct SnippetPaletteView: View {
     }
 
     private func preview(for snippet: Snippet) -> String {
-        let flat = snippet.content
+        let flat = SnippetPlaceholders.forDisplay(snippet.content)
             .replacingOccurrences(of: "\n", with: " ")
             .trimmingCharacters(in: .whitespaces)
         return flat.isEmpty ? "palette.emptySnippet".loc : flat
     }
 
+    private func moveSelection(by step: Int) -> KeyPress.Result {
+        guard !results.isEmpty else { return .ignored }
+        selectedIndex = min(results.count - 1, max(0, selectedIndex + step))
+        return .handled
+    }
+
     private func pickSelected() {
-        guard results.indices.contains(selectedIndex) else { return }
+        guard results.indices.contains(selectedIndex) else { runEmptyAction(); return }
         onPick(results[selectedIndex])
     }
 }

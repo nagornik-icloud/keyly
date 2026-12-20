@@ -66,6 +66,12 @@ class MenuBarController: NSObject, VoiceTimerPresenting, MenuBarAnimating {
                                                selector: #selector(rebuildMenu),
                                                name: .customHotKeyChanged,
                                                object: nil)
+        // Pause can also be lifted from the main window's banner: without this the menu kept
+        // offering "Resume" while the app was already running (review 20.12.2026).
+        NotificationCenter.default.addObserver(self,
+                                               selector: #selector(pauseChangedElsewhere),
+                                               name: AppPause.changed,
+                                               object: nil)
         NotificationCenter.default.addObserver(self,
                                                selector: #selector(tapHealthChanged),
                                                name: .eventTapHealthChanged,
@@ -182,6 +188,11 @@ class MenuBarController: NSObject, VoiceTimerPresenting, MenuBarAnimating {
     // MARK: - Menu
 
     /// Toggles pause from the menu.
+    @objc private func pauseChangedElsewhere() {
+        applyPauseState()
+        rebuildMenu()
+    }
+
     @objc private func togglePause() {
         AppPause.isPaused.toggle()
         Log.info(.app, "Пауза: \(AppPause.isPaused ? "включена" : "снята")")
@@ -246,7 +257,8 @@ class MenuBarController: NSObject, VoiceTimerPresenting, MenuBarAnimating {
         // turn them back on.
         let pauseItem = actionItem(AppPause.isPaused ? "menu.resume".loc : "menu.pause".loc,
                                    #selector(togglePause))
-        pauseItem.state = AppPause.isPaused ? .on : .off
+        // No checkmark: the title already flips to "Resume", and "✓ Resume" read as "resuming is
+        // on" — the opposite of the paused state it marked (20.12.2026). The icon shows the pause.
         menu.addItem(pauseItem)
         menu.addItem(actionItem("menu.settings".loc, #selector(openSettings), key: ","))
         menu.addItem(.separator())

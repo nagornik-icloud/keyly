@@ -20,9 +20,18 @@ enum SnippetSearch {
         let enabled = snippets.filter { $0.isEnabled }
         guard !cleaned.isEmpty else { return enabled }
 
+        // The same keys in the other layout: "ыйк" is "sig" typed with Russian on. Keyly is a
+        // layout switcher — its own search must not fail on the very mistake it exists to fix.
+        // The query as typed wins a tie, so a real Cyrillic match stays first.
+        let swapped = LayoutMapper.detectLayout(of: cleaned)
+            .map { LayoutMapper.convert(cleaned, from: $0).lowercased() }
+            .flatMap { $0 == cleaned ? nil : $0 }
+
         return enabled
             .compactMap { snippet -> Match? in
-                guard let score = score(snippet, query: cleaned) else { return nil }
+                let direct = score(snippet, query: cleaned)
+                let viaLayout = swapped.flatMap { score(snippet, query: $0) }.map { $0 - 1 }
+                guard let score = [direct, viaLayout].compactMap({ $0 }).max() else { return nil }
                 return Match(snippet: snippet, score: score)
             }
             // Stable sort: equal scores keep the original order — otherwise equally relevant

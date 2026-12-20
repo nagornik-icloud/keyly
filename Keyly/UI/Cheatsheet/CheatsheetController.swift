@@ -46,7 +46,7 @@ final class CheatsheetController {
         // Show on the screen that currently has focus: on a second monitor a window that opened
         // on the main one is useless — the user simply won't see it. Placed by the same rule as
         // the snippet palette: two hotkey panels open in one spot.
-        let screen = NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? NSScreen.main
+        let screen = CheatsheetView.targetScreen()
         if let frame = screen?.visibleFrame {
             panel.setFrameOrigin(FloatingPlacement.nearTop(size: size, in: frame))
         }

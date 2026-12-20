@@ -269,3 +269,18 @@ struct ModelPricingTests {
         #expect(ModelPricing.Unit.perMinute.price(for: "gpt-4o-mini") == nil)
     }
 }
+
+/// The palette preview shows text as a person reads it: no literal cursor token.
+@Suite struct SnippetPlaceholderDisplayTests {
+    @Test("Cursor token disappears from the preview, both spellings")
+    func cursorHidden() {
+        #expect(SnippetPlaceholders.forDisplay("name{cursor}.surname") == "name.surname")
+        let ru = SnippetPlaceholders.Token.caret.rawValue
+        #expect(SnippetPlaceholders.forDisplay("a\(ru)b") == "ab")
+    }
+
+    @Test("Date and clipboard tokens stay — they tell what goes there")
+    func otherTokensStay() {
+        #expect(SnippetPlaceholders.forDisplay("on {date}: {clipboard}") == "on {date}: {clipboard}")
+    }
+}

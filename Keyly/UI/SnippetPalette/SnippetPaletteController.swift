@@ -14,6 +14,13 @@ final class SnippetPaletteController {
 
     private var panel: NSPanel?
     private var focusSnapshot: FocusSnapshot?
+    private var resignKeyObserver: NSObjectProtocol?
+    private var becameActiveObserver: NSObjectProtocol?
+    /// The app in front when the palette opened. Captured apart from `focusSnapshot`, which needs
+    /// Accessibility: giving the front back must work even without it.
+    private var previousApp: NSRunningApplication?
+    /// Keyly's own windows (the main window) put away while the palette is up — see `show`.
+    private var stashedWindows: [NSWindow] = []
 
     private struct FocusSnapshot {
         let app: NSRunningApplication?
@@ -24,11 +31,19 @@ final class SnippetPaletteController {
 
     // MARK: - Showing
 
+    /// Open or close by the SAME hotkey. "Open" means on screen AND taking keys: a panel hidden by
+    /// `hidesOnDeactivate` (the user clicked into another app) still answered `isVisible == true`,
+    /// so the next press "closed" a window nobody saw and the palette opened only on the second
+    /// press (measured 20.12.2026: log "hotkey pressed" without "palette opened").
     func toggle() {
-        if panel?.isVisible == true { close() } else { show() }
+        if let panel, panel.isVisible, panel.isKeyWindow { close(returnFocus: true) } else { show() }
     }
 
     func show() {
+        // A second press while the palette is still becoming key (activation in flight) must not
+        // re-capture "the user's app" — by then that is Keyly itself, and Esc/insert would lose
+        // the real one.
+        if let panel, panel.isVisible { return }
         // Capture focus BEFORE showing: as soon as the palette becomes key, the "current focus" is ours.
         focusSnapshot = captureFocusSnapshot()
 
@@ -36,7 +51,7 @@ final class SnippetPaletteController {
         var view = SnippetPaletteView(
             snippets: snippets,
             onPick: { [weak self] snippet in self?.insert(snippet) },
-            onCancel: { [weak self] in self?.close() }
+            onCancel: { [weak self] in self?.close(returnFocus: true) }
         )
         // Both exits lead to the WINDOW: the palette closes, the window opens on snippets.
         // Otherwise someone who pressed ⌘↩ or "Create" stays in the palette and can't tell
@@ -45,25 +60,89 @@ final class SnippetPaletteController {
             self?.close()
             NotificationCenter.default.post(name: .openSnippetInEditor, object: snippet.id)
         }
-        view.onCreateSnippet = { [weak self] in
+        view.onCreateSnippet = { [weak self] name in
             self?.close()
-            NotificationCenter.default.post(name: .openSnippetInEditor, object: nil)
+            // A String asks the editor for a NEW snippet with that name; nil — a blank one.
+            NotificationCenter.default.post(name: .openSnippetInEditor, object: name ?? "")
+        }
+        view.onOpenSnippets = { [weak self] in
+            self?.close()
+            NotificationCenter.default.post(name: .openSnippetInEditor,
+                                            object: snippets.first?.id)
         }
 
-        let hosting = NSHostingView(rootView: view)
         // 760pt, not 560: with the preview pane to the right of the list, the old width
         // cut the text down to two or three words per line — a preview in such a column
         // answers "this one or the next?" no better than no preview at all.
-        hosting.frame = NSRect(x: 0, y: 0, width: 760, height: Self.height(for: snippets.count))
+        //
+        // The size is pinned on the SwiftUI ROOT, not only on the hosting view: by default
+        // `NSHostingView` resizes the window to the content's ideal size, and the palette opened
+        // ~390pt wide — preview squeezed to "Нов…", the "select" hint wrapped letter by letter
+        // (20.12.2026). Same lesson as `LiveWindowCapture.makeWindow`.
+        let size = NSSize(width: Self.width, height: Self.height(for: snippets.count))
+        let hosting = NSHostingView(rootView: view.frame(width: size.width, height: size.height))
+        hosting.sizingOptions = []
+        hosting.frame = NSRect(origin: .zero, size: size)
 
         let panel = existingPanel()
         panel.contentView = hosting
-        panel.setContentSize(hosting.frame.size)
+        // The pinned `size`, not `hosting.frame.size`: assigning `contentView` fits the hosting
+        // view to the panel's CURRENT content size (zero for a fresh panel), and centering then
+        // used width 0 — the palette's left edge landed on the screen's middle.
+        panel.setContentSize(size)
         centerNearTop(panel)
-        // makeKey is required — without it you can't type in the search field.
-        panel.makeKeyAndOrderFront(nil)
+        // makeKey + activate are both required — without them the search field gets no keys
+        // (measured 20.12.2026: without `activate` the typed letters went to TextEdit). Because
+        // Keyly becomes active, every close that is not an insert hands the front back to the app
+        // the user was typing in (`close(returnFocus:)`).
+        previousApp = NSWorkspace.shared.frontmostApplication
+        // Activate FIRST, then make the palette key. The other order let activation hand the keys
+        // back to Keyly's last key window (Settings, if open): from the second opening on, typed
+        // letters never reached the search field (measured 20.12.2026).
+        // Activation raises every Keyly window: an open main window jumped over the person's
+        // document while the palette was up (20.12.2026; activating without
+        // `.activateAllWindows` did not prevent it). Put those windows away for the palette's
+        // lifetime; `close` returns them BEHIND the document. Not when the person called the
+        // palette from Keyly's own window — that window is what they are looking at.
+        if previousApp != NSRunningApplication.current {
+            stashedWindows = NSApp.windows.filter { $0.isVisible && $0.level == .normal && $0 !== panel }
+            stashedWindows.forEach { $0.orderOut(nil) }
+        }
         NSApp.activate(ignoringOtherApps: true)
+        panel.makeKeyAndOrderFront(nil)
+        // Activation completes asynchronously and then restores Keyly's last key window, taking
+        // the keys from the palette again. Re-key the palette once activation has landed.
+        if let becameActiveObserver { NotificationCenter.default.removeObserver(becameActiveObserver) }
+        becameActiveObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main
+        ) { [weak self, weak panel] _ in
+            MainActor.assumeIsolated {
+                guard let self, let panel, panel.isVisible else { return }
+                panel.makeKeyAndOrderFront(nil)
+                if let observer = self.becameActiveObserver {
+                    NotificationCenter.default.removeObserver(observer)
+                    self.becameActiveObserver = nil
+                }
+                self.closeWhenKeyIsLost(panel)
+            }
+        }
+        // Already active (opened from a Keyly window): no activation will land, arm right away.
+        if NSApp.isActive { closeWhenKeyIsLost(panel) }
         Log.info(.snippets, "Палитра открыта, сниппетов: \(snippets.count)")
+    }
+
+    /// Losing key (a click into another app or window) CLOSES the palette for real, so its
+    /// state can't drift from what is on screen. Armed only after activation has landed: while it
+    /// is in flight AppKit briefly hands the keys to another Keyly window, and that is not the
+    /// user leaving.
+    private func closeWhenKeyIsLost(_ panel: NSPanel) {
+        if let resignKeyObserver { NotificationCenter.default.removeObserver(resignKeyObserver) }
+        resignKeyObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.didResignKeyNotification, object: panel, queue: .main
+        ) { [weak self] _ in
+            // The user went somewhere else on purpose: do not drag them back.
+            MainActor.assumeIsolated { self?.close() }
+        }
     }
 
     /// Palette height follows the LIBRARY SIZE, not a fixed value.
@@ -79,20 +158,45 @@ final class SnippetPaletteController {
     ///
     /// 48 — search field, 44 — row height (`KeylyRow.height`), 34 — footer with hints.
     /// The 400 ceiling stays as before, the 220 floor keeps the preview from collapsing into a slit.
+    static let width: CGFloat = 760
+
     static func height(for snippetCount: Int) -> CGFloat {
         let rows = min(max(snippetCount, 1), 8)
         let ideal = 48 + CGFloat(rows) * 44 + 34
         return min(max(ideal, 220), 400)
     }
 
-    func close() {
+    /// `returnFocus` — Esc or the hotkey again: the user wants to keep typing where they were.
+    /// Before 20.12.2026 those exits only hid the panel, Keyly stayed the active app, and the next
+    /// letters went nowhere ("works stupidly").
+    func close(returnFocus: Bool = false) {
+        for observer in [resignKeyObserver, becameActiveObserver].compactMap({ $0 }) {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        resignKeyObserver = nil
+        becameActiveObserver = nil
+        // A FRESH panel per opening: a reused one came back key but its search field never
+        // got the keys again — from the second opening on, typing and Enter did nothing
+        // (measured 20.12.2026). The first opening always worked, so every opening is a first.
         panel?.orderOut(nil)
+        panel?.contentView = nil
+        panel = nil
+        if returnFocus, let app = previousApp, app != NSRunningApplication.current {
+            app.activate()
+        }
+        previousApp = nil
+        // Back where they were — behind the person's app, not over it. A path that wants the main
+        // window in front (the editor) brings it forward on its own.
+        stashedWindows.forEach { $0.orderBack(nil) }
+        stashedWindows = []
     }
 
     // MARK: - Insertion
 
     private func insert(_ snippet: Snippet) {
-        close()
+        // Front goes back to the user's app first; `restoreFocus` then puts the caret back into
+        // the exact field (that part needs Accessibility).
+        close(returnFocus: true)
         Task { @MainActor in
             // Restore focus BEFORE inserting: the palette took it, and without restoring it Cmd+V goes
             // nowhere (or into the Keyly app itself).
@@ -136,9 +240,10 @@ final class SnippetPaletteController {
         created.hasShadow = true
         created.appearance = NSAppearance(named: .darkAqua)
         created.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-        // Close when the user moves to another window: a forgotten palette floating above
-        // everything is the most annoying kind of overlay.
-        created.hidesOnDeactivate = true
+        // NOT `hidesOnDeactivate`: Keyly is never the active app while the palette is up (see
+        // `show`), so that flag hid the palette the moment it appeared. Leaving for another
+        // window still closes it — through `didResignKeyNotification` in `show`.
+        created.hidesOnDeactivate = false
         panel = created
         return created
     }

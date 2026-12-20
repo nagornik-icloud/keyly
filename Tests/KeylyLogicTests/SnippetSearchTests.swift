@@ -35,6 +35,21 @@ struct SnippetSearchTests {
         #expect(ranked.first?.name == "почта", "сниппет, названный по триггеру, обязан быть первым")
     }
 
+    @Test("Запрос не в той раскладке находит сниппет: «ыйк» — это «sig»")
+    func wrongLayoutQueryFinds() {
+        let sig = snippet("Signature", "Best regards", triggers: [";sig"])
+        let mail = snippet("Email", "hello@example.com", triggers: ["@@mail"])
+        #expect(SnippetSearch.rank([mail, sig], query: "ышп").map(\.name) == ["Signature"])
+        #expect(SnippetSearch.rank([mail, sig], query: "ьфшд").map(\.name) == ["Email"])
+    }
+
+    @Test("Прямое совпадение в своей раскладке стоит выше совпадения через другую")
+    func directMatchBeatsLayoutSwap() {
+        let ru = snippet("ышп", "русский")          // name typed in Cyrillic on purpose
+        let en = snippet("sig", "english")
+        #expect(SnippetSearch.rank([en, ru], query: "ышп").map(\.name) == ["ышп", "sig"])
+    }
+
     @Test("Порядок весов: точный триггер > префикс триггера > имя > текст")
     func scoreOrder() {
         let exact = SnippetSearch.score(snippet("x", "y", triggers: ["адр"]), query: "адр")!

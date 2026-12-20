@@ -54,6 +54,9 @@ final class VoiceErrorToastController: VoiceErrorToastPresenting, ErrorToastPres
         showToast(content: AnyView(view), interactive: true)
     }
 
+    /// Bumped on every show; a fade-out finishing for an older generation leaves the window alone.
+    private var generation = 0
+
     /// Remove the toast immediately (on click) without waiting for the auto timer.
     private func dismiss() {
         hideTask?.cancel()
@@ -61,11 +64,20 @@ final class VoiceErrorToastController: VoiceErrorToastPresenting, ErrorToastPres
         NSAnimationContext.runAnimationGroup({ context in
             context.duration = 0.15
             window.animator().alphaValue = 0
-        }, completionHandler: { window.orderOut(nil) })
+        }, completionHandler: { [weak self, generation] in
+            // A newer toast may already be on screen in this same window: do not hide it.
+            guard self?.generation == generation else { return }
+            window.orderOut(nil)
+        })
     }
 
     private func showToast(content: AnyView, interactive: Bool) {
         hideTask?.cancel()
+        // Every show starts a new generation. A fade-out of the previous toast that is already
+        // running finishes on the SAME reused window; without this check its `orderOut` hid the
+        // new toast a moment after it appeared (found 20.12.2026; the badge has the same guard).
+        generation &+= 1
+        let generation = generation
 
         let targetScreen = NSScreen.main ?? NSScreen.screens.first
         guard let targetScreen else { return }
@@ -137,11 +149,12 @@ final class VoiceErrorToastController: VoiceErrorToastPresenting, ErrorToastPres
         }
 
         let hide = DispatchWorkItem { [weak self] in
-            guard let self, let window = self.window else { return }
+            guard let self, let window = self.window, self.generation == generation else { return }
             NSAnimationContext.runAnimationGroup({ context in
                 context.duration = 0.2
                 window.animator().alphaValue = 0
-            }, completionHandler: {
+            }, completionHandler: { [weak self] in
+                guard self?.generation == generation else { return }
                 window.orderOut(nil)
             })
         }

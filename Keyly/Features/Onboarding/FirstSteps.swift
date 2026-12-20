@@ -17,6 +17,9 @@ struct FirstStepsInput {
     /// Voice switched off on purpose: asking for half a gigabyte of model or a recognition key for a
     /// feature the person turned off would be nagging, not a step.
     var voiceEnabled: Bool = true
+    /// Recognition is set up but macOS keeps the microphone closed: the step is done, yet its line
+    /// must not say "ready" — the Readiness card below asks for the microphone (20.12.2026).
+    var micMissing: Bool = false
 }
 
 /// "First steps" logic — PURE, no UI or system calls. The Overview card and the wizard summary

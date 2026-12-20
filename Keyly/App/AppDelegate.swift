@@ -319,6 +319,21 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // The "Show" output gets a panel at the caret with Insert / Copy / Close, not a
         // toast: a toast vanished after eight seconds together with the paid answer.
         CustomModuleRunner.shared.resultPanelPresenter = resultPanelController
+        #if DEBUG
+        // Live check of the "Show" panel without an AI key: the panel opens at 4 s and again at
+        // 14 s (the second opening is where a reused palette panel used to lose its keys).
+        if ProcessInfo.processInfo.environment["KEYLY_RESULT_PANEL_PROBE"] == "1" {
+            for delay in [4.0, 14.0] {
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                    self?.resultPanelController.showResultPanel(
+                        title: "Probe", text: "Probe result text \(Int(delay))", caretRect: nil,
+                        actions: ResultPanelActions(
+                            insert: { Log.info(.modules, "ResultPanelProbe: insert") },
+                            copy: { ClipboardManager.write("probe-copied-\(Int(delay))") }))
+                }
+            }
+        }
+        #endif
         // "Needs an API key" is a toast whose click opens the key sheet on the feature's screen.
         missingKeyPresenter.toastPresenter = voiceErrorToastController
         missingKeyPresenter.onAddKey = { [weak self] context in
@@ -435,7 +450,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         showOnboarding()
         // Re-post AFTER showing: a freshly created window subscribes only now.
         DispatchQueue.main.async {
-            NotificationCenter.default.post(name: .openSnippetInEditor, object: note.object)
+            NotificationCenter.default.post(name: .showSnippetInEditorWindow, object: note.object)
         }
     }
 

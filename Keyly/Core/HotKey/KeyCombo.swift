@@ -34,8 +34,14 @@ extension Notification.Name {
     static let uiVisibilityChanged = Notification.Name("uiVisibilityChanged")
     static let lastActionChanged = Notification.Name("lastActionChanged")
     static let snippetsChanged = Notification.Name("snippetsChanged")
-    /// Open the window on snippets: `object` is the id of the snippet to expand, `nil` — create a new one.
+    /// Open the window on snippets. `object`: a `UUID` — expand that snippet; a `String` — create a new
+    /// snippet with that name (empty string — unnamed); `nil` — just open the list.
     static let openSnippetInEditor = Notification.Name("openSnippetInEditor")
+    /// The window-side half of `openSnippetInEditor`: AppDelegate shows the window, then relays
+    /// on THIS name. Relaying on the same name made AppDelegate hear its own post — an endless
+    /// loop that, for "create", appended an empty snippet on every turn (hundreds in seconds;
+    /// found 20.12.2026, shipped since 26.07.2026, commit 0b12f74).
+    static let showSnippetInEditorWindow = Notification.Name("showSnippetInEditorWindow")
     /// Show the wizard again.
     static let showWizardAgain = Notification.Name("showWizardAgain")
 }
