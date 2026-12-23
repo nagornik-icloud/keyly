@@ -1,8 +1,8 @@
 import Foundation
 
 /// WebSocket client for the OpenAI Realtime Transcription API.
-/// Flow: connect → wait for transcription_session.created → send .update with the model
-/// and turn_detection=null (we drive start/stop manually) → send audio chunks →
+/// Flow: connect → wait for session.created → send session.update with the model
+/// and turn_detection=null (we drive start/stop manually) → wait for session.updated → send audio chunks →
 /// on commit receive completed events with the final text.
 final class RealtimeTranscriptionClient: NSObject {
     enum ClientError: Error, LocalizedError {
@@ -44,7 +44,7 @@ final class RealtimeTranscriptionClient: NSObject {
     private var task: URLSessionWebSocketTask?
     private var urlSession: URLSession?
     private var isOpen = false
-    private var didReceiveSessionCreated = false
+    private var didConfirmSettings = false
     /// The stream's transcription model — the one `RecognitionModelPlan` says recognises live.
     /// It used to be written here and never read: the session went with a hardcoded name.
     private var pendingModel: String = RecognitionModelPlan.streamingOpenAI[0]
@@ -55,23 +55,18 @@ final class RealtimeTranscriptionClient: NSObject {
     /// .completed and .done don't produce duplicates.
     private var completedItemIds: Set<String> = []
     private var didLogFirstDelta = false
-
-    /// The Realtime session model is the chat wrapper of the WS session (GA: `gpt-realtime-2`).
-    /// The underlying transcription model goes separately in audio.input.transcription.model.
-    private static let realtimeSessionModel = "gpt-realtime-2"
+    /// Audio waits here until `session.updated`.
+    private var gate = PreReadyAudioGate()
 
     @MainActor
     func connect(apiKey: String, model: String, language: String?) {
         guard task == nil else { return }
         pendingModel = model
         pendingLanguage = language
-        didReceiveSessionCreated = false
+        didConfirmSettings = false
+        gate = PreReadyAudioGate()
 
-        // GA endpoint — model is REQUIRED in the URL, and it must be the realtime model,
-        // not the transcription one. The transcription model goes in session.update.
-        var components = URLComponents(string: "wss://api.openai.com/v1/realtime")!
-        components.queryItems = [URLQueryItem(name: "model", value: Self.realtimeSessionModel)]
-        var request = URLRequest(url: components.url!)
+        var request = URLRequest(url: RealtimeTranscriptionConfig.url)
         request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
 
         let config = URLSessionConfiguration.default
@@ -85,14 +80,14 @@ final class RealtimeTranscriptionClient: NSObject {
         isOpen = true
         listen()
 
-        // 5-second timeout — if the server doesn't send session.created by then, fail
-        // explicitly. The WS can hang silently if the key has no Realtime access.
+        // 5-second timeout — if the server doesn't confirm the settings (session.updated) by then,
+        // fail explicitly: until that moment the audio is only held, never sent. The WS can hang silently if the key has no Realtime access.
         connectTimeoutTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 5_000_000_000)
             await MainActor.run { [weak self] in
                 guard let self else { return }
-                if !self.didReceiveSessionCreated, self.isOpen {
-                    Log.info(.voice, "Realtime: connect timeout — нет session.created за 5с")
+                if !self.didConfirmSettings, self.isOpen {
+                    Log.info(.voice, "Realtime: connect timeout — нет session.updated за 5с")
                     self.onError?(ClientError.connectTimeout)
                     self.close()
                 }
@@ -101,14 +96,12 @@ final class RealtimeTranscriptionClient: NSObject {
     }
 
     func sendAudio(_ pcm: Data) {
-        guard let task, isOpen else { return }
-        let base64 = pcm.base64EncodedString()
-        let payload: [String: Any] = [
-            "type": "input_audio_buffer.append",
-            "audio": base64
-        ]
-        send(payload)
-        _ = task
+        guard task != nil, isOpen else { return }
+        gate.offer(pcm).forEach(append)
+    }
+
+    private func append(_ pcm: Data) {
+        send(["type": "input_audio_buffer.append", "audio": pcm.base64EncodedString()])
     }
 
     func commit() {
@@ -152,32 +145,10 @@ final class RealtimeTranscriptionClient: NSObject {
     }
 
     private func sendSessionUpdate() {
-        // The URL with gpt-realtime-2 created a realtime session. session.update must
-        // confirm the same type ("realtime"). We don't send response.create — the model
-        // generates nothing in reply, it only gives us input_audio_transcription.
-        //
         // The model is the one the caller passed (`RecognitionModelPlan.streamingOpenAI`): only it
-        // sends deltas while the person speaks — the others in a realtime session answer only once
-        // the audio is closed (live probe, table in `RecognitionModelPlan`). What goes in
-        // the transcription block (and why without a prompt) — `RealtimeTranscriptionConfig`.
-        let payload: [String: Any] = [
-            "type": "session.update",
-            "session": [
-                "type": "realtime",
-                "audio": [
-                    "input": [
-                        "format": [
-                            "type": "audio/pcm",
-                            "rate": 24000
-                        ],
-                        "transcription": RealtimeTranscriptionConfig.transcription(
-                            model: pendingModel, language: pendingLanguage),
-                        "turn_detection": NSNull()
-                    ]
-                ]
-            ]
-        ]
-        send(payload)
+        // sends deltas while the person speaks — the others answer only once the audio is closed
+        // (live probe, table in `RecognitionModelPlan`).
+        send(RealtimeTranscriptionConfig.sessionUpdate(model: pendingModel, language: pendingLanguage))
     }
 
     private func listen() {
@@ -225,11 +196,12 @@ final class RealtimeTranscriptionClient: NSObject {
         switch type {
         case "session.created":
             Log.info(.voice, "Realtime: session.created")
-            didReceiveSessionCreated = true
-            connectTimeoutTask?.cancel()
             sendSessionUpdate()
         case "session.updated":
             Log.info(.voice, "Realtime: session.updated")
+            didConfirmSettings = true
+            connectTimeoutTask?.cancel()
+            gate.open().forEach(append)
             onConnected?()
         case "conversation.item.input_audio_transcription.delta":
             if !didLogFirstDelta {
@@ -272,10 +244,11 @@ final class RealtimeTranscriptionClient: NSObject {
     /// and emits it through the item_id deduplicator.
     ///
     /// The role filter here is the ONLY structural guard on this path, so it is not "just in case".
-    /// The session is opened on the chat model gpt-realtime-2: its own (assistant) items arrive in
+    /// The channel is transcription-only now, but a chat session delivers its own (assistant) items in
     /// THE SAME event with the same content[].transcript field — only that is a transcript of the
-    /// MODEL's speech, not the user's. The text then goes straight into the field under the cursor
-    /// (VoiceToTextManager, live delta typing), and there is no post-processing at the "verbatim"
+    /// MODEL's speech, not the user's. Keyly ran on such a session up to 3.1.1, and the filter stays
+    /// in case the server ever sends a foreign item here. The text then goes straight into the field
+    /// under the cursor (VoiceToTextManager, live delta typing), and there is no post-processing at the "verbatim"
     /// level that could notice anything. So without this check the model's reply reaches the user
     /// as their own speech — the reported symptom: "I want to dictate something, and instead the
     /// app immediately answers my question. I don't need that."

@@ -60,6 +60,8 @@ let package = Package(
                 "Features/Statistics/Plural.swift",
                 "Features/VoiceToText/DiskSpace.swift",
                 "Features/VoiceToText/TranscriptionPrompt.swift",
+                "Features/VoiceToText/PreReadyAudioGate.swift",
+                "Features/VoiceToText/LiveStopRecovery.swift",
                 "Features/VoiceToText/RealtimeItemFilter.swift",
                 "Features/VoiceToText/RealtimeTranscriptionConfig.swift",
                 "Features/VoiceToText/RecognitionModelPlan.swift",

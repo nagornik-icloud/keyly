@@ -13722,18 +13722,19 @@
       }
     },
     "whatsNew.body": {
+      "comment": "3.1.4",
       "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Feature switches now sit in their sections on the left, keys in “AI keys”, and a feature’s key is picked on its own screen. Keyboard layout and typo correction work only when the cursor is in a text field. New: Claude (Anthropic) keys, and Esc cancels dictation without reaching the app. The full list of changes is on the Keyly releases page on GitHub."
+            "value": "Live typing is more reliable: a short phrase and the last words are no longer lost when recording stops right after the speech. It also only writes speech down: there is nothing behind it that could answer a question instead of typing it. OpenAI shuts the previous way down on June 1, 2027; after that, versions before 3.1.2 will insert the text all at once instead of typing along with the speech. Settings and keys stay as they were. The full list of changes is on the Keyly releases page on GitHub."
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Переключатели функций теперь в их разделах слева, ключи — в разделе «Ключи AI», а ключ для функции выбирается на её экране. Раскладка и опечатки срабатывают, только когда курсор в поле ввода. Новое: ключи Claude (Anthropic), а Esc отменяет диктовку и не доходит до программы. Полный список изменений — на странице версий Keyly на GitHub."
+            "value": "Печать на лету стала надёжнее: короткая фраза и последние слова больше не теряются, если остановить запись сразу после речи. И она только записывает речь: отвечать на вопрос вместо записи там больше некому. OpenAI отключит прежний способ 1 июня 2027 года: версии до 3.1.2 после этого будут вставлять текст целиком, а не по ходу речи. Настройки и ключи остались как были. Полный список изменений — на странице версий Keyly на GitHub."
           }
         }
       }

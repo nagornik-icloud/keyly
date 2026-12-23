@@ -25,43 +25,6 @@ final class RealtimeVoiceSession: ObservableObject {
     /// Callback for every delta — for live typing straight into the input field.
     var onDeltaTyped: ((String) -> Void)?
 
-    /// The final joined text, split into sentences: every `sentencesPerParagraph` sentences
-    /// make one paragraph, separated by `\n\n`. Done locally and instantly — no LLM requests.
-    var finalText: String {
-        let joined = completedSegments.joined(separator: " ")
-        return Self.splitIntoParagraphs(joined).trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    private static func splitIntoParagraphs(_ text: String, sentencesPerParagraph: Int = 3) -> String {
-        guard !text.isEmpty else { return text }
-        // Split at sentence-ending punctuation followed by a space.
-        // A unique marker is used to keep the punctuation mark itself intact.
-        let marker = "\u{0001}"
-        var marked = text
-        for ending in [". ", "! ", "? ", "… "] {
-            marked = marked.replacingOccurrences(of: ending,
-                                                 with: String(ending.first!) + marker)
-        }
-        let sentences = marked
-            .components(separatedBy: marker)
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-
-        guard sentences.count > sentencesPerParagraph else { return text }
-
-        var paragraphs: [[String]] = [[]]
-        for sentence in sentences {
-            if paragraphs[paragraphs.count - 1].count >= sentencesPerParagraph {
-                paragraphs.append([sentence])
-            } else {
-                paragraphs[paragraphs.count - 1].append(sentence)
-            }
-        }
-        return paragraphs
-            .map { $0.joined(separator: " ") }
-            .joined(separator: "\n\n")
-    }
-
     /// What to show in the UI right now: completed + partial, separated by a space.
     var displayText: String {
         let body = completedSegments.joined(separator: " ")
@@ -71,15 +34,18 @@ final class RealtimeVoiceSession: ObservableObject {
 
     private let client = RealtimeTranscriptionClient()
     private let capture = RealtimeAudioCapture()
-    private var continuation: CheckedContinuation<String, Never>?
-    private var idleDeadline: Task<Void, Never>?
-    private var maxDeadline: Task<Void, Never>?
-
-    private let idleWaitNs: UInt64 = 1_500_000_000   // 1.5 s of server silence → finish
-    private let maxWaitNs: UInt64  = 6_000_000_000   // hard ceiling of 6 s
+    private var tailContinuation: CheckedContinuation<TailOutcome, Never>?
+    private var tailDeadline: Task<Void, Never>?
 
     /// Seconds of audio captured so far — to decide whether a fallback makes sense.
     var capturedSeconds: Double { capture.capturedSeconds }
+
+    /// The recording so far — `LiveStopRecovery` looks for speech in it.
+    var capturedPCM: Data { capture.capturedPCM }
+
+    /// Whether the server has sent any text. Not "is anything typed": in a password field the words
+    /// come and are deliberately not typed.
+    var heardWords: Bool { !partial.isEmpty || !completedSegments.isEmpty }
 
     /// Dumps the accumulated PCM as a WAV file (for falling back to /audio/transcriptions).
     @discardableResult
@@ -95,8 +61,6 @@ final class RealtimeVoiceSession: ObservableObject {
         client.onPartial = { [weak self] delta in
             guard let self else { return }
             self.partial += delta
-            // The server is still sending — extend the idle timer.
-            if case .finalizing = self.state { self.rescheduleIdleDeadline() }
             // Hand the delta out — the manager types it into the field right away.
             self.onDeltaTyped?(delta)
         }
@@ -107,16 +71,16 @@ final class RealtimeVoiceSession: ObservableObject {
             if !trimmed.isEmpty {
                 self.completedSegments.append(trimmed)
             }
-            // While finalizing, keep waiting for more chunks in case a long phrase
-            // was cut into segments with processing pauses.
-            if case .finalizing = self.state { self.rescheduleIdleDeadline() }
+            // The recording is one piece: it is cut by our own commit only, so its transcript is
+            // the last thing to come.
+            if case .finalizing = self.state { self.endTail(.complete) }
         }
         client.onError = { [weak self] error in
             guard let self else { return }
             let msg = (error as? RealtimeTranscriptionClient.ClientError)?.message ?? error.localizedDescription
             self.state = .failed(msg)
             self.onFailed?(msg)
-            self.resolveFinalization()
+            self.endTail(.failed(msg))
         }
         client.onClosed = { [weak self] in
             guard let self else { return }
@@ -150,68 +114,54 @@ final class RealtimeVoiceSession: ObservableObject {
         }
     }
 
-    /// Stops recording, sends commit and waits for the final text.
-    /// Returns the joined result. Waits for up to 1.5 s of server silence or 6 s at most.
-    func finishAndCollect() async -> String {
-        switch state {
-        case .recording, .connecting:
-            break
-        case .failed:
-            return finalText
-        default:
-            return finalText
-        }
+    enum TailOutcome: Equatable {
+        /// The server has sent everything it heard.
+        case complete
+        /// The limit ran out: what has come is all there will be.
+        case timedOut
+        /// The channel broke while waiting; the message is the one `onFailed` got.
+        case failed(String)
+        /// Cancelled (Esc) while waiting.
+        case cancelled
+    }
 
+    /// Stops the microphone and waits for the words still on their way, `limit` seconds at most.
+    ///
+    /// WHY. Words arrive 0.5–2 seconds behind the speech. The channel used to be closed at the very
+    /// moment of the stop, and the end of the phrase was lost: "Когда ты" instead of "Когда ты
+    /// приедешь?". The words keep coming through `onDeltaTyped`, appended to what is already typed.
+    func finishTail(limit: Double) async -> TailOutcome {
+        if case .failed(let message) = state { return .failed(message) }
         state = .finalizing
         capture.stop()
         client.commit()
-
-        let text: String = await withCheckedContinuation { cont in
-            self.continuation = cont
-            self.rescheduleIdleDeadline()
-            self.maxDeadline = Task { [weak self] in
-                try? await Task.sleep(nanoseconds: self?.maxWaitNs ?? 6_000_000_000)
-                await MainActor.run { [weak self] in
-                    self?.resolveFinalization()
-                }
+        return await withCheckedContinuation { cont in
+            tailContinuation = cont
+            tailDeadline = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: UInt64(limit * 1_000_000_000))
+                guard !Task.isCancelled else { return }
+                self?.endTail(.timedOut)
             }
         }
-        client.close()
-        state = .finished
-        return text
     }
 
-    private func rescheduleIdleDeadline() {
-        idleDeadline?.cancel()
-        idleDeadline = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: self?.idleWaitNs ?? 1_500_000_000)
-            if Task.isCancelled { return }
-            await MainActor.run { [weak self] in
-                self?.resolveFinalization()
-            }
-        }
+    private func endTail(_ outcome: TailOutcome) {
+        tailDeadline?.cancel()
+        tailDeadline = nil
+        guard let cont = tailContinuation else { return }
+        tailContinuation = nil
+        cont.resume(returning: outcome)
     }
 
     /// Full cancel — without keeping the text.
     func cancel() {
         capture.stop()
         client.close()
-        resolveFinalization()
+        endTail(.cancelled)
         state = .idle
         completedSegments = []
         partial = ""
         level = 0
-    }
-
-    private func resolveFinalization() {
-        idleDeadline?.cancel()
-        idleDeadline = nil
-        maxDeadline?.cancel()
-        maxDeadline = nil
-        if let cont = continuation {
-            continuation = nil
-            cont.resume(returning: finalText)
-        }
     }
 }
 

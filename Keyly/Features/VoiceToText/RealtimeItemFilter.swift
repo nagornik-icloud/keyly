@@ -8,11 +8,12 @@ import Foundation
 /// level. So the decision must be verified by tests, not by reading code — otherwise it relies on
 /// attentiveness, which is exactly how the hole got in.
 ///
-/// WHERE THE HOLE CAME FROM. The session is opened on the CHAT model `gpt-realtime-2`; the only thing
+/// WHERE THE HOLE CAME FROM. Up to 3.1.1 the session was opened on a CHAT model; the only thing
 /// keeping it from generating a reply was the `turn_detection: NSNull()` field, the code didn't read the
 /// server's confirmation, and `extractTranscript` took `content[].transcript` without checking whose
 /// item it was. Assistant text would have entered the user's field indistinguishable from their speech —
-/// exactly the channel through which complaints like "the AI answers my speech" arise.
+/// exactly the channel through which complaints like "the AI answers my speech" arise. The channel is
+/// transcription-only now (`RealtimeTranscriptionConfig.url`); the filter stays as the second barrier.
 enum RealtimeItemFilter {
 
     enum Verdict: Equatable {

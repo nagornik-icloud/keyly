@@ -1,5 +1,33 @@
 # Changelog
 
+## 3.1.4
+
+Settings, keys, snippets and commands carry over from 3.1.3 as they are.
+
+- Live typing: the last words are no longer lost when recording stops right after the speech.
+  Keyly waits for them for up to a second and a half and finishes as soon as they come.
+- "What's new" on the Overview describes the version it names: in 3.1.1 it still told about 3.1.0.
+
+## 3.1.3
+
+Settings, keys, snippets and commands carry over from 3.1.2 as they are.
+
+- Live typing: a short phrase stopped before the first words appeared used to vanish. Now the
+  recording is recognized as a whole and inserted. Silence and an accidental press insert nothing.
+
+## 3.1.2
+
+Settings, keys, snippets and commands carry over from 3.1.1 as they are.
+
+- Live typing through OpenAI opens a transcription-only channel instead of a chat session on
+  `gpt-realtime-2`. The recognition model is the same (`gpt-realtime-whisper`), so are speed and
+  accuracy, but there is no chat model behind the channel that could answer the speech.
+- Live typing: the first moments of a phrase wait until the connection is set up instead of being
+  sent early, so the dictation language picked in Keyly applies to the first words too. With
+  "Auto" the first words can still be misheard, as before; picking the language helps.
+- OpenAI shuts `gpt-realtime-2` down on June 1, 2027. From then on live typing in Keyly 3.1.1 and
+  earlier stops working: the text is inserted all at once after the recording. Update to keep it.
+
 ## 3.1.1
 
 Fixes. Settings, keys, snippets and commands carry over from 3.1.0 as they are.

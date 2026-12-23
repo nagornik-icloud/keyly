@@ -5,8 +5,8 @@ import Testing
 ///
 /// On this path the filter is the ONLY
 /// structural protection: deltas are typed straight into the field under the cursor, and processing with its guard
-/// is not called at all at the "As spoken" level. Meanwhile the session is opened on a CHAT model
-/// (`gpt-realtime-2`), and before this fix `extractTranscript` took the transcript without checking
+/// is not called at all at the "As spoken" level. The session used to be opened on a CHAT model
+/// (up to 3.1.1), and before this fix `extractTranscript` took the transcript without checking
 /// whose item it was: assistant text would have been entered as the user's own speech.
 ///
 /// The failure this guards against: instead of transcribing speech verbatim, the model

@@ -67,7 +67,10 @@ final class VoiceToTextManager: NSObject {
 
     private let recorder = VoiceRecorder()
     private let transcriptionService = TranscriptionService()
-    private var isTranscribing = false
+    private var isTranscribing: Bool { transcribingHolders > 0 }
+    /// A count, not a flag: when the channel breaks during the wait for the last words, the stop and
+    /// the whole-recording fallback overlap, and the stop ending first must not call it finished.
+    private var transcribingHolders = 0
     private var startDate: Date?
     private var recordingTimer: Timer?
     private var focusSnapshot: FocusSnapshot?
@@ -75,6 +78,14 @@ final class VoiceToTextManager: NSObject {
     /// What live dictation typed into the start field and what it could not (the cursor left).
     /// Backspace counts come from `typed`; after the cursor leaves, the field is never edited again.
     private var liveLedger = LiveTypingLedger()
+    /// The recording is stopped and the last words are still being typed (`stopRealtimeAndPaste`).
+    private var isCollectingTail = false
+    /// How long the stop waits for them; with `lastPieceSeconds` — a second and a half at most.
+    /// They usually take well under a second.
+    private static let tailLimit = 1.4
+    /// The microphone hands sound over in pieces of up to 0.1 s: stopping at the very press would
+    /// cut the end of a word off.
+    private static let lastPieceSeconds = 0.1
     /// Live typing already fell back to "insert all at once" and said so in this session. The
     /// fallback used to be silent: a broken live stream went unnoticed until someone happened to
     /// notice it. Once per session, not on every dictation: if the stream
@@ -397,7 +408,8 @@ final class VoiceToTextManager: NSObject {
             guard let self else { return }
             // Don't type during finalizing/stop — otherwise a late delta would sneak in after
             // `typed` is captured and desync the field from what we are about to replace.
-            guard !self.isTranscribing else { return }
+            // The exception is the wait for the last words: nothing is replaced until it ends.
+            guard !self.isTranscribing || self.isCollectingTail else { return }
             let stillHere = self.liveLedger.focusLeft ? false : self.keyboardStillIn(self.focusSnapshot)
             // Secure field: live typing is not allowed. The check is cheap (no BFS/hit test), and
             // focus may have moved to a password field during dictation.
@@ -484,11 +496,22 @@ final class VoiceToTextManager: NSObject {
             return
         }
 
+        await insertWholeRecording(of: session, ledger: ledger, field: field,
+                                   writeFailedMessage: message, afterLiveFailure: true)
+    }
+
+    /// Recognizes the whole recording through the file path and puts the text into the start field
+    /// instead of what live typing left there. Shared by a broken live channel and by a stop before
+    /// the first words. The caller owns the indicator and the operation lock.
+    private func insertWholeRecording(of session: RealtimeVoiceSession, ledger: LiveTypingLedger,
+                                      field: FocusSnapshot?, writeFailedMessage: String,
+                                      afterLiveFailure: Bool) async {
+        let typed = ledger.typed
         // Dump the PCM to a WAV file and send it the regular way.
         let tempURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("realtime-fallback-\(UUID().uuidString).wav")
         guard session.writeCapturedAudio(to: tempURL) else {
-            errorToastPresenter?.showVoiceErrorToast(message: message)
+            errorToastPresenter?.showVoiceErrorToast(message: writeFailedMessage)
             focusSnapshot = nil
             return
         }
@@ -496,9 +519,9 @@ final class VoiceToTextManager: NSObject {
         Log.warn(.voice, "VoiceToText: fallback start, wav=\(tempURL.lastPathComponent)")
         // The transport stays out of sight, but the failure does not: once the text is in the
         // field, a toast says live typing didn't work (`announceLiveFallback`).
-        isTranscribing = true
+        transcribingHolders += 1
         defer {
-            isTranscribing = false
+            transcribingHolders -= 1
             try? FileManager.default.removeItem(at: tempURL)
         }
 
@@ -521,10 +544,18 @@ final class VoiceToTextManager: NSObject {
             // Replace what realtime typed with the final fallback text — or, if the cursor has left
             // the start field, leave the field alone and hand the text over via the clipboard.
             if !trimmed.isEmpty {
-                let edited = await editStartFieldIfSafe(ledger, field: field, oldLength: typed.count, newText: trimmed)
-                if edited { announceLiveFallback() } else { bufferBecauseFocusLeft(trimmed) }
+                if CaretProbe.isSecureNow() {
+                    // The same refusal as live typing: nothing is typed into a password field.
+                    badgePresenter?.showBadge(BadgeText.secureTyping)
+                } else if await editStartFieldIfSafe(ledger, field: field, oldLength: typed.count, newText: trimmed) {
+                    if afterLiveFailure { announceLiveFallback() }
+                } else {
+                    bufferBecauseFocusLeft(trimmed)
+                }
             } else if !typed.isEmpty {
                 _ = await editStartFieldIfSafe(ledger, field: field, oldLength: typed.count, newText: "")
+            } else if !afterLiveFailure {
+                badgePresenter?.showBadge(BadgeText.nothingHeard)
             }
             liveLedger = LiveTypingLedger()
             focusSnapshot = nil
@@ -534,7 +565,7 @@ final class VoiceToTextManager: NSObject {
                 _ = await editStartFieldIfSafe(ledger, field: field, oldLength: typed.count, newText: "")
             }
             liveLedger = LiveTypingLedger()
-            showRecognitionError(error)
+            if !OperationGate.cancelledNow() { showRecognitionError(error) }
             focusSnapshot = nil
         }
     }
@@ -648,8 +679,8 @@ final class VoiceToTextManager: NSObject {
 
     private func stopAndTranscribe() async {
         guard !isTranscribing else { return }
-        isTranscribing = true
-        defer { isTranscribing = false }
+        transcribingHolders += 1
+        defer { transcribingHolders -= 1 }
         // Cleanup via defer — otherwise an early return (no audio file) would leave the menu bar
         // icon hidden forever and wouldn't reset focusSnapshot for the next session.
         defer {
@@ -868,26 +899,62 @@ final class VoiceToTextManager: NSObject {
     private func stopRealtimeAndPaste() async {
         guard let session = realtimeSession else { return }
         if isTranscribing { return }
-        isTranscribing = true
-        defer { isTranscribing = false }
+        transcribingHolders += 1
+        defer { transcribingHolders -= 1 }
 
-        // CRITICAL: detach live typing right away. Otherwise deltas already received from the
-        // server and still queued on the main actor would fire AFTERWARDS — typing more text into
-        // the field while we count backspaces from the already captured `typed`. The field and
-        // `typed` would desync → cursor in the middle, garbage letters.
-        session.onDeltaTyped = nil
-        // Do NOT hide the indicator: post-processing is ahead and will still edit the field.
-        // It used to be removed here — and all that time the user saw nothing, although the
-        // text under the cursor could change at any moment.
+        // Do NOT hide the indicator: the last words and post-processing are ahead and will still
+        // edit the field. It used to be removed here — and all that time the user saw nothing,
+        // although the text under the cursor could change at any moment.
         realtimeIndicatorPresenter?.markRealtimeIndicatorProcessing()
+        stopTimer()
+        startDate = nil
+
+        // The words run behind the speech: keep typing them for a moment after the stop. They are
+        // appended to what is already in the field, exactly as while speaking.
+        isCollectingTail = true
+        defer { isCollectingTail = false }
+        try? await Task.sleep(nanoseconds: UInt64(Self.lastPieceSeconds * 1_000_000_000))
+        // Esc or a broken channel took the dictation over during the wait (here and below).
+        guard realtimeSession === session else { return }
+        // No words at all — the whole recording is recognized instead (or nothing, if nobody spoke).
+        let recovery = LiveStopRecovery.decide(heardWords: session.heardWords, pcm: session.capturedPCM)
+        if recovery == .keepTyped {
+            let outcome = await session.finishTail(limit: Self.tailLimit)
+            Log.info(.voice, "VoiceToText: конец фразы — \(outcome)")
+            if case .failed(let message) = outcome {
+                await handleRealtimeFailure(message: message)
+                return
+            }
+            guard realtimeSession === session else { return }
+        }
+
+        // CRITICAL: detach live typing BEFORE reading the ledger. Otherwise deltas already received
+        // from the server and still queued on the main actor would fire AFTERWARDS — typing more
+        // text into the field while we count backspaces from the already captured `typed`. The
+        // field and `typed` would desync → cursor in the middle, garbage letters.
+        isCollectingTail = false
+        session.onDeltaTyped = nil
         // The text is already in the field thanks to live delta typing.
         let ledger = liveLedger
         let typed = ledger.typed
         let field = focusSnapshot
         session.cancel()
         realtimeSession = nil
-        stopTimer()
-        startDate = nil
+
+        if recovery == .recognizeWhole {
+            Log.info(.voice, "VoiceToText: остановлено до первых слов — распознаём запись целиком")
+            statusAnimator?.endMenuAnimation()
+            await insertWholeRecording(of: session, ledger: ledger, field: field,
+                                       writeFailedMessage: "voice.err.generic".loc, afterLiveFailure: false)
+            finishOverlay()
+            statusPresenter?.restoreMenuBarIcon()
+            releaseOperation()
+            return
+        }
+        if recovery == .nothingHeard {
+            Log.info(.voice, "VoiceToText: остановлено до первых слов, речи в записи нет")
+            badgePresenter?.showBadge(BadgeText.nothingHeard)
+        }
 
         liveLedger = LiveTypingLedger()
         focusSnapshot = nil
